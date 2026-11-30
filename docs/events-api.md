@@ -527,7 +527,7 @@ pi.events.on("flow:question", (data: {
 }) => { ... });
 ```
 
-Several questions may be open at once (parallel steps, fan-out instances, extension prompts). The `context` object is the same [question context block](flows.md#question-context-block) the parent sees in `flow_control` `wait` / `status`. Unless a `flow_control wait` is blocked, the question is also posted once into the parent session as a visible `flow:ask` custom message (follow-up, `triggerTurn: true`; never interrupts a turn in progress). Answer it from outside the model with [`flow:reply`](#flowreply--flowreply-result).
+Several questions may be open at once (parallel steps, fan-out instances, extension prompts). The `context` object is the same [question context block](flows.md#question-context-block) the parent sees in `flow_control` `wait` / `status`. Nothing is posted into the parent session automatically; a person may post it as a visible `flow:ask` message with [`flow:ask-session`](#flowask-session--flowask-session-result). Answer it from outside the model with [`flow:reply`](#flowreply--flowreply-result).
 
 ---
 
@@ -690,7 +690,7 @@ pi.events.emit("flow:run", { flowName: "my-flow" });
 
 **Payload:** `{ flowName: string; task?: string; inputs?: Record<string, unknown>; notifyParent?: boolean }`
 
-`notifyParent: true` makes the run [parent-attached](flows.md#parent-attached-runs): its questions, notes and outcome wait in the mailbox of the session that emitted the event, which reads and answers them with `flow_control`. Each question is also posted once into that session as a `flow:ask` message (unless a `flow_control wait` is blocked); notes and the outcome are never posted. Without it the run is detached and never asks anyone. The main-session [`flow_run`](tools-reference.md#flow_run) tool uses this same dispatch path with `notifyParent: true`.
+`notifyParent: true` makes the run [parent-attached](flows.md#parent-attached-runs): its questions, notes and outcome wait in the mailbox of the session that emitted the event, which reads and answers them with `flow_control`. Nothing is posted into that session automatically; a person may post open questions with [`flow:ask-session`](#flowask-session--flowask-session-result). Without it the run is detached and never asks anyone. The main-session [`flow_run`](tools-reference.md#flow_run) tool uses this same dispatch path with `notifyParent: true`.
 
 #### Dispatch is always observable
 
@@ -865,6 +865,24 @@ pi.events.on("flow:reply-result", (data: {
   reason?:     string;     // invalid: why
   options?:    string[];   // invalid: the valid options
   requestId?:  string;
+}) => { ... });
+```
+
+---
+
+### `flow:ask-session` / `flow:ask-session-result`
+
+Post open parent questions into the parent session so its model answers them (e.g. the dashboard "Ask session" button). Person-triggered only — the engine never posts on its own. Same handler as the `/flows:ask-session [question_id]` command: `FlowManager.askSession(questionId?)`. Posts every open question, or only `question_id`, as one visible message each: `pi.sendMessage({ customType: "flow:ask", content, display: true }, { deliverAs: "followUp", triggerTurn: true })`, content rendered like `flow_control wait` output. Starts a turn when the session is idle; never interrupts a turn in progress. The model answers with `flow_control reply`.
+
+```typescript
+pi.events.emit("flow:ask-session", {
+  question_id?: string;   // omit: all open questions
+  requestId?:   string;   // echoed on the result
+});
+
+pi.events.on("flow:ask-session-result", (data: {
+  posted:     string[];   // ids posted; [] when none open / unknown id
+  requestId?: string;
 }) => { ... });
 ```
 

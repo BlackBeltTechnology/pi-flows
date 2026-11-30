@@ -119,29 +119,6 @@ The engine SHALL emit `flow:question` when a question opens (runId, `question_id
 - **WHEN** the parent's `wait` tool call is aborted
 - **THEN** `wait` SHALL return at once and the run SHALL keep going
 
-### Requirement: Only questions are posted to the parent session
-When a question opens in a parent-attached run and no `flow_control wait` is blocked, the engine SHALL post exactly one visible `flow:ask` message into the parent session containing the question, its `question_id`, step, agent, options, timeout, context block and how to answer (`flow_control reply`), delivered as `followUp` with `triggerTurn: true`: it SHALL start a turn when the parent is idle and SHALL NOT interrupt a turn in progress. The same SHALL hold in the terminal TUI, print mode and the dashboard. Questions SHALL NOT be batched. `ctx.parent.tell` notes and the run end SHALL NOT be posted; the parent reads them with `flow_control status` / `wait`.
-
-#### Scenario: Idle TUI session gets the question
-- **WHEN** a person starts a flow with a slash command in the pi terminal and an agent asks a question
-- **THEN** one `flow:ask` message SHALL appear in the session, a turn SHALL start, and the model SHALL be able to answer with `flow_control reply`
-
-#### Scenario: Two parallel questions
-- **WHEN** two agents open questions at the same time
-- **THEN** two `flow:ask` messages SHALL be posted, one per question
-
-#### Scenario: A blocked wait takes it
-- **WHEN** the parent is blocked in `flow_control wait` and a question opens
-- **THEN** `wait` SHALL return the question and no `flow:ask` message SHALL be posted for it
-
-#### Scenario: Run end and notes are silent
-- **WHEN** an attached run calls `ctx.parent.tell` and ends without asking anything
-- **THEN** nothing SHALL be posted to the parent session
-
-#### Scenario: Nobody answers
-- **WHEN** a posted question is not answered before its timeout
-- **THEN** it SHALL close with `via: "timeout"` and the asker SHALL continue on its fallback
-
 ### Requirement: People answer questions through `flow:reply`
 The engine SHALL listen for the bus event `flow:reply` `{ question_id, answer?, notes?, decide?, requestId? }` and apply it exactly as `flow_control reply` does (same validation, same outcomes). It SHALL then emit `flow:reply-result` `{ question_id, outcome, reason?, options?, requestId? }` where `outcome` is `answered`, `invalid` or `not_pending`. The first reply to close a question SHALL win, whether from a person or the parent model. Nothing SHALL be sent into the parent session.
 
@@ -160,3 +137,33 @@ The engine SHALL listen for the bus event `flow:reply` `{ question_id, answer?, 
 #### Scenario: Fork delegation
 - **WHEN** `flow:reply` carries `decide: true` for a fork question offering delegation
 - **THEN** the fork SHALL resolve through its decider
+
+### Requirement: The engine never posts to the parent session on its own
+The engine SHALL NOT send any message into the parent session automatically — not for an opened question, a `ctx.parent.tell` note or the run end. Questions, notes and the outcome SHALL stay stored until the parent reads them with `flow_control` or a person posts questions with `flow:ask-session`.
+
+#### Scenario: Question opens
+- **WHEN** an agent of an attached run opens a question and nobody triggers `flow:ask-session`
+- **THEN** no message SHALL be sent to the parent session
+
+#### Scenario: Run end and notes
+- **WHEN** an attached run calls `ctx.parent.tell` and ends
+- **THEN** no message SHALL be sent to the parent session
+
+### Requirement: A person posts open questions to the session
+The engine SHALL handle the bus event `flow:ask-session` `{ question_id?, requestId? }` and the command `/flows:ask-session [question_id]` the same way: post every open question, or only the named one, into the parent session as one visible `flow:ask` message each, rendered like `flow_control wait` output (id, step, agent, options, timeout, context, how to answer), delivered as `followUp` with `triggerTurn: true`. The event SHALL then emit `flow:ask-session-result` `{ posted, requestId? }` with the posted ids. The command SHALL notify the user when nothing was posted.
+
+#### Scenario: Dashboard button
+- **WHEN** two questions are open and `flow:ask-session` is emitted without `question_id`
+- **THEN** two `flow:ask` messages SHALL be posted and `flow:ask-session-result` SHALL list both ids
+
+#### Scenario: One question
+- **WHEN** `flow:ask-session` names one of two open questions
+- **THEN** only that question SHALL be posted
+
+#### Scenario: Nothing open
+- **WHEN** `flow:ask-session` names no open question
+- **THEN** nothing SHALL be posted and `flow:ask-session-result` SHALL report `posted: []`
+
+#### Scenario: Terminal command
+- **WHEN** a person runs `/flows:ask-session` in the pi terminal while a question is open
+- **THEN** the question SHALL be posted, a turn SHALL start if the session is idle, and the model SHALL be able to answer with `flow_control reply`

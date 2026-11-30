@@ -4,11 +4,10 @@
 // Questions from worker agents (`ask_parent`), agent extension prompts
 // (`ctx.ui.*`) and fork steps park here until the parent replies through
 // `flow_control`, a timeout fires, or the asker can no longer continue. New
-// questions, `tell` notes and the run end wake a blocked `wait`. A new question
-// with no blocked wait is posted once into the parent session (`prompt` hook);
-// notes and the run end are never posted — the parent reads them with
-// `flow_control`. See change: add-flow-parent-mailbox, parent-mailbox-pull-only,
-// flow-reply-event.
+// questions, `tell` notes and the run end wake a blocked `wait`. Nothing is ever
+// posted into the parent session automatically: only a person's
+// `flow:ask-session` / `/flows:ask-session` posts open questions (FlowManager).
+// See change: add-flow-parent-mailbox, parent-mailbox-pull-only, flow-ask-session.
 // ---------------------------------------------------------------------------
 
 import { fenceData, type QuestionContext } from "./question-context.js";
@@ -92,8 +91,6 @@ export interface WaitResult {
 export interface MailboxHooks {
   onQuestion?: (q: OpenQuestion) => void;
   onAnswer?: (q: OpenQuestion, via: CloseVia, result?: QuestionResult) => void;
-  /** Post a newly opened question into the parent session; skipped when a blocked `wait` takes it (change: flow-reply-event). */
-  prompt?: (q: OpenQuestion) => void;
 }
 
 interface Entry {
@@ -190,8 +187,7 @@ export class FlowMailbox {
         entry.detach = () => signal.removeEventListener("abort", onAbort);
       }
       safe(() => this.hooks.onQuestion?.(q));
-      if (this.waiter) safe(() => this.announce());
-      else safe(() => this.hooks.prompt?.(q));
+      safe(() => this.announce());
     });
   }
 

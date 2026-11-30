@@ -60,15 +60,24 @@ export class FlowManager {
     this.mailbox = new FlowMailbox({
       onQuestion: (q) => { for (const obs of this.observers) obs.onQuestion?.(q); },
       onAnswer: (q, via, result) => { for (const obs of this.observers) obs.onAnswer?.(q, via, result); },
-      // One followUp prompt per question: starts a turn when idle, never interrupts a busy model.
-      // Same path in the TUI, print mode and the dashboard.
-      prompt: (q) => {
-        this.config.getPi().sendMessage?.(
-          { customType: "flow:ask", content: renderMail([q]), display: true },
-          { deliverAs: "followUp", triggerTurn: true },
-        );
-      },
     }, { defaultTimeoutS: () => this.askTimeoutS });
+  }
+
+  /**
+   * Person-triggered only (`flow:ask-session` / `/flows:ask-session`): post the
+   * open questions — or just `questionId` — into the session, one `flow:ask`
+   * followUp prompt each (starts a turn when idle, never interrupts). Never
+   * called automatically. Returns the posted ids. See change: flow-ask-session.
+   */
+  askSession(questionId?: string): string[] {
+    const qs = this.mailbox.open().filter((q) => !questionId || q.question_id === questionId);
+    for (const q of qs) {
+      this.config.getPi().sendMessage?.(
+        { customType: "flow:ask", content: renderMail([q]), display: true },
+        { deliverAs: "followUp", triggerTurn: true },
+      );
+    }
+    return qs.map((q) => q.question_id);
   }
 
   get isRunning(): boolean {

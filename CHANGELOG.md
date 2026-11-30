@@ -9,9 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Questions reach the session again — questions only** (`flow-reply-event`). Each question of a parent-attached run is posted once into the session as a visible `flow:ask` message (`followUp` + `triggerTurn`): an idle session starts a turn and answers with `flow_control reply`; a busy one sees it after its current turn. Works the same in the pi terminal TUI, print mode and the dashboard — a person's `/some-flow` in the terminal no longer asks into the void. One message per question; skipped when a blocked `flow_control wait` takes the question. `ctx.parent.tell` notes and the run end are still never posted.
+- **Ask the session — person-triggered only** (`flow-ask-session`). Nothing is ever posted into the parent session automatically (questions, notes, run end). A person posts open questions on demand: bus event `flow:ask-session` `{ question_id?, requestId? }` (dashboard button) or `/flows:ask-session [question_id]` in the pi terminal TUI. Each open question (or the named one) becomes one visible `flow:ask` message (`followUp` + `triggerTurn`: starts a turn when idle, never interrupts); the model answers with `flow_control reply`. The event replies with `flow:ask-session-result` `{ posted, requestId? }`; the command notifies when nothing is open.
 - **`flow:reply` bus event** `{ question_id, answer?, notes?, decide?, requestId? }` — a person (e.g. the dashboard card) answers directly, same validation as `flow_control reply`; the engine answers with `flow:reply-result` `{ question_id, outcome, reason?, options?, requestId? }`. First reply wins.
-- `flow:question` carries the effective timeout (`timeoutS` incl. the `flows.askTimeoutS` default) and `expiresAt`; `flow:answer` carries `answer` (default on timeout), `notes`, `decide`. `MailboxHooks.prompt`; `onAnswer` gets the close result.
+- `flow:question` carries the effective timeout (`timeoutS` incl. the `flows.askTimeoutS` default) and `expiresAt`; `flow:answer` carries `answer` (default on timeout), `notes`, `decide`. `onAnswer` gets the close result; `FlowManager.askSession(questionId?)`.
 
 ## [v0.13.0] - 2026-11-30
 
