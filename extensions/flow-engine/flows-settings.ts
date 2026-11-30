@@ -1,5 +1,6 @@
 // ---------------------------------------------------------------------------
-// Flows settings — `flows.modelFallback` and `flows.decisionAgent`.
+// Flows settings — `flows.modelFallback`, `flows.decisionAgent`, `flows.decider`
+// and the parent-question limits (`flows.askTimeoutS`).
 //
 // Same sources as edit-flow-config.ts (project overrides global, no trust gate):
 //   - global:  ~/.pi/agent/settings.json
@@ -12,6 +13,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { ENTRY_FORMS, TRUST_MODES, isValidEntry, parseDeciderSpec } from "./decider/chain.js";
 import type { DeciderSpec } from "./types.js";
+import { DEFAULT_QUESTION_CONTEXT_MAX_BYTES } from "./question-context.js";
 
 export type ModelFallbackMode = "session" | "error";
 
@@ -20,7 +22,31 @@ export interface FlowsSettings {
   decisionAgent: string | undefined;
   /** `flows.decider` default chain for decision steps (undefined → [agent]). */
   decider: DeciderSpec | undefined;
+  /** Default timeout (s) of a parent question without its own; 0 = none (change: flow-context-and-parent-asks). */
+  askTimeoutS: number;
+  /** Cap (bytes) of one stored run-context value / patch. */
+  contextValueMaxBytes: number;
+  /** Cap (bytes) of a question's rendered context block. */
+  questionContextMaxBytes: number;
   warnings: string[];
+}
+
+export const DEFAULT_ASK_TIMEOUT_S = 3600;
+export const DEFAULT_CONTEXT_VALUE_MAX_BYTES = 65536;
+
+/** A non-negative integer setting (project overrides global); invalid → default + warning. */
+function readCount(
+  key: string,
+  project: Record<string, unknown>,
+  global: Record<string, unknown>,
+  fallback: number,
+  warnings: string[],
+): number {
+  const raw = key in project ? project[key] : global[key];
+  if (raw === undefined) return fallback;
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) return raw;
+  warnings.push(`Invalid flows.${key} ${JSON.stringify(raw)} (use a non-negative integer); using ${fallback}.`);
+  return fallback;
 }
 
 function readFlowsBlock(path: string): Record<string, unknown> {
@@ -64,5 +90,10 @@ export function readFlowsSettings(projectRoot: string, opts: { home?: string } =
     }
   }
 
-  return { modelFallback, decisionAgent, decider, warnings };
+  const askTimeoutS = readCount("askTimeoutS", project, global, DEFAULT_ASK_TIMEOUT_S, warnings);
+  const contextValueMaxBytes = readCount("contextValueMaxBytes", project, global, DEFAULT_CONTEXT_VALUE_MAX_BYTES, warnings) || DEFAULT_CONTEXT_VALUE_MAX_BYTES;
+
+  const questionContextMaxBytes = readCount("questionContextMaxBytes", project, global, DEFAULT_QUESTION_CONTEXT_MAX_BYTES, warnings) || DEFAULT_QUESTION_CONTEXT_MAX_BYTES;
+
+  return { modelFallback, decisionAgent, decider, askTimeoutS, contextValueMaxBytes, questionContextMaxBytes, warnings };
 }

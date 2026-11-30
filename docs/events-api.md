@@ -288,7 +288,7 @@ Listen to these events to observe a running flow.
 
 Every core lifecycle payload below carries a `runId: string` — an engine-minted identifier that is stable for the duration of one run and distinct across runs. It is minted once by `FlowManager.start()` and stamped onto every live payload, so it is present in **headless/RPC sessions too**, not only under the TUI.
 
-The core set carrying `runId`: `flow:flow-started`, `flow:agent-started`, `flow:agent-complete`, `flow:assistant-text`, `flow:thinking-text`, `flow:subagent-tool-call`, `flow:subagent-tool-result`, `flow:auto-decision`, `flow:decision`, `flow:loop-iteration`, `flow:agent-error`, `flow:question`, `flow:answer`, `flow:complete`. On `flow:complete` the payload is a `FlowResult`, which carries it as `FlowResult.runId`.
+The core set carrying `runId`: `flow:flow-started`, `flow:agent-started`, `flow:agent-complete`, `flow:assistant-text`, `flow:thinking-text`, `flow:subagent-tool-call`, `flow:subagent-tool-result`, `flow:auto-decision`, `flow:decision`, `flow:loop-iteration`, `flow:context`, `flow:agent-error`, `flow:question`, `flow:answer`, `flow:complete`. On `flow:complete` the payload is a `FlowResult`, which carries it as `FlowResult.runId`.
 
 Use `runId` to correlate interleaved events when a host multiplexes several sessions, and to discard stale events from a previous run.
 
@@ -418,7 +418,7 @@ pi.events.on("flow:subagent-tool-result", (data: {
 
 ### `flow:auto-decision`
 
-An agent made an autonomous decision at a fork step (autonomous mode).
+A fork was decided by its decider (fallback or parent delegation).
 
 ```typescript
 pi.events.on("flow:auto-decision", (data: {
@@ -434,7 +434,7 @@ pi.events.on("flow:auto-decision", (data: {
 
 ### `flow:decision`
 
-Emitted once per decision (autonomous `fork`, fork "Other", `agent-decision`), after the [decider chain](flows.md#decider-chain-classifier-decisions) ran. Persisted as `flow_decision`. `flow:auto-decision` is still emitted for forks (its `agentName` is the entry that decided; `confidence` is added for classifiers).
+Emitted once per decision (a fork decided by its decider — fallback or parent delegation, fork "Other", `agent-decision`), after the [decider chain](flows.md#decider-chain-classifier-decisions) ran. Persisted as `flow_decision`. `flow:auto-decision` is still emitted for forks (its `agentName` is the entry that decided; `confidence` is added for classifiers).
 
 ```ts
 pi.events.on("flow:decision", (data: {
@@ -479,9 +479,24 @@ pi.events.on("flow:loop-iteration", (data: {
 
 ---
 
+### `flow:context`
+
+A step's [run-context](flows.md#run-context) write was applied. Emitted once per written key, when the writing step completes with status `complete`, in completion order (a later write of the same key replaces the earlier one). A step that ends `error`, `blocked` or `skipped` emits none. Not persisted.
+
+```typescript
+pi.events.on("flow:context", (data: {
+  runId:  string;
+  stepId: string;   // the writing step
+  key:    string;   // a key declared in the flow's `context:`
+  value:  unknown;  // in the key's declared type
+}) => { ... });
+```
+
+---
+
 ### `flow:question`
 
-A [parent-attached](flows.md#parent-attached-runs) run opened a question: a worker agent's `ask_parent`, an agent extension prompt (`ctx.ui.*`), or a fork step. Persisted as `flow_question`.
+A [parent-attached](flows.md#parent-attached-runs) run opened a question: an agent's `ask_parent`, an agent extension prompt (`ctx.ui.*`), or a fork step. Persisted as `flow_question`.
 
 ```typescript
 pi.events.on("flow:question", (data: {
@@ -490,7 +505,7 @@ pi.events.on("flow:question", (data: {
   stepId:       string;
   agent:        string;
   item?:        { index: number; count: number }; // fan-out instance
-  kind:         "agent" | "extension" | "fork";
+  kind:         "agent" | "extension" | "fork" | "code";
   question:     string;
   options?:     string[];
   multiSelect?: boolean;
@@ -498,10 +513,20 @@ pi.events.on("flow:question", (data: {
   canDecide?:   boolean;                         // fork: delegation to its decider is offered
   timeoutS?:    number;
   default?:     string | string[];
+  payload?:     Record<string, unknown>;         // the asker's own context (ask_parent `context`, fork `ask_context:`)
+  context?:     {                                // context block, built when the question opened
+    flow:     string;
+    step:     string;
+    values:   Record<string, unknown>;           // declared run-context values
+    changes:  Array<{ step: string; item?: number; path: string; added: number; removed: number }>;
+    upstream: Record<string, string>;            // completed upstream step → summary
+    payload?: Record<string, unknown>;
+    text:     string;                            // rendered block, capped at flows.questionContextMaxBytes
+  };
 }) => { ... });
 ```
 
-Several questions may be open at once (parallel steps, fan-out instances, extension prompts).
+Several questions may be open at once (parallel steps, fan-out instances, extension prompts). The `context` object is the same [question context block](flows.md#question-context-block) the parent sees in `flow:mail` and `flow_control`.
 
 ---
 
@@ -515,7 +540,7 @@ pi.events.on("flow:answer", (data: {
   question_id: string;
   stepId:      string;
   agent:       string;
-  kind:        "agent" | "extension" | "fork";
+  kind:        "agent" | "extension" | "fork" | "code";
   via:         "reply" | "timeout" | "cancel";
 }) => { ... });
 ```
@@ -549,18 +574,6 @@ General notification from pi-flows to be displayed to the user.
 pi.events.on("flow:notify", (data: {
   message: string;
   level:   "info" | "warning" | "error";
-}) => { ... });
-```
-
----
-
-### `flow:autonomous-mode-changed`
-
-Autonomous mode was toggled.
-
-```typescript
-pi.events.on("flow:autonomous-mode-changed", (data: {
-  enabled: boolean;
 }) => { ... });
 ```
 
@@ -724,16 +737,6 @@ Abort the currently running flow.
 
 ```typescript
 pi.events.emit("flow:abort", {});
-```
-
----
-
-### `flow:toggle-autonomous`
-
-Toggle autonomous mode on or off. Fires `flow:autonomous-mode-changed` after toggling.
-
-```typescript
-pi.events.emit("flow:toggle-autonomous", {});
 ```
 
 ---

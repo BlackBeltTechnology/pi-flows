@@ -324,6 +324,7 @@ description: What this flow does # REQUIRED — shown in listings
 max_concurrent: 3                # optional — parallel agent cap (default: 4)
 task_required: true              # optional — prompt user for task if no args given
 task_prompt: "Enter your task:"  # optional — custom prompt text
+parent: optional                 # optional — `required` refuses detached starts
 inputs:                          # optional — typed input schema (see below)
   ref:   { type: string, required: true }
   count: { type: number }
@@ -341,6 +342,11 @@ steps:
 | `task_required` | No | `false` | When `true`, prompts the user for a task description if the slash-command is invoked with no arguments. The answer becomes `${{task}}`. |
 | `task_prompt` | No | `"Describe what you want <name> to do:"` | Custom prompt text shown when `task_required` triggers. |
 | `inputs` | No | — | Optional typed input schema (see [Typed flow inputs](#typed-flow-inputs)). |
+| `context` | No | — | Declared run-context keys: a list of `{ name, type?, description?, default? }`. `name` is a JavaScript identifier; `type` is `string` (default), `number`, `boolean`, `object` or `array`; `default` must match the type. Duplicate names and the reserved name `changes` are errors. The built-in, read-only `changes` key lists the file changes agents made through `edit` / `write` ([flows.md → Built-in `changes`](flows.md#built-in-changes)). Read as `${{context.KEY}}`; written by steps' `writes_context:`. See [flows.md → Run Context](flows.md#run-context). |
+| `parent` | No | `optional` | `required` declines a detached start before any step runs: `flow:run` without `notifyParent: true` emits a rejection `flow:complete` (no `flow:flow-started`), the slash command in print/JSON mode reports the error via `flow:notify`, programmatic `runFlow` throws. Attached starts run normally. Any other value is a parse error. See [flows.md → Flows that require a parent](flows.md#flows-that-require-a-parent). |
+| `ask` | No | per step type | Default ask switch (`true` / `false`) for `agent`, `agent-decision` and `fork` steps without their own `ask:`. Without it, `agent` and `fork` default to `true`, `agent-decision` to `false`. See [flows.md → The ask switch](flows.md#the-ask-switch). |
+
+A parent question with no timeout of its own closes after the setting `flows.askTimeoutS` (default 3600 s, `0` = none); see [flows.md → Question timeout](flows.md#question-timeout).
 
 ---
 
@@ -440,6 +446,8 @@ The primary step type. Dispatches a named agent with an optional task and inputs
 | `inputs` | No | Named inputs wired from template expressions. Each key becomes `${{input.KEY}}` in the agent's prompt. |
 | `on_error` | No | Step ID to route to on error. Must be later in file order (not itself). |
 | `output` | No | Output file path hint. |
+| `ask` | No | `true` / `false`. In a parent-attached run, `true` gives the agent `ask_parent` regardless of `tools:`; `false` removes it and makes the agent's extension prompts (`ctx.ui.*`) resolve cancelled. Defaults to the flow's `ask:`, else `true`. |
+| `writes_context` | No | Declared [run-context](flows.md#run-context) keys this step may write, via `finish({ context: { key: value } })` (typed per the declaration; an invalid value fails the `finish` call; omitted keys keep their value). Undeclared keys and use on a fan-out target are validation errors; two unordered steps writing one key only warn (last to complete wins). Applied only when the step completes `complete`. |
 
 > On success a step **falls through** to the next step in file order — there is no success-routing field. Order a later step after this one with `blockedBy`; select a forward path (including skipping steps) with a `fork` or `code-decision` node.
 
@@ -466,10 +474,10 @@ The primary step type. Dispatches a named agent with an optional task and inputs
 
 Asks a question and routes to different steps based on the selected option. Forks never open a human dialog (the parent model escalates with its own `ask_user` when it must):
 
-- **Parent-attached run** ([Parent-attached runs](flows.md#parent-attached-runs)): the question goes to the main session's model, which replies with the option(s) — or, when the fork has a decider, with `decide: true` (+ `notes`) or free text (`allowCustom`) to delegate to the decider chain. A delegation that yields no valid branch routes to `on_error` when set; otherwise the parent is asked once more, accepting only the options. Optional `ask_timeout_s` + `ask_default` close the question with a default option.
-- **Detached run:** in autonomous mode the fork is decided by its decider chain (the `agent` entry uses the step `agent:`, else the flow `decision_agent:`, else `flows.decisionAgent`, else the built-in `flow-decision`); otherwise it takes the first option.
+- **Parent-attached run, `ask: true`** ([Parent-attached runs](flows.md#parent-attached-runs)): the question goes to the main session's model, which replies with the option(s) — or, when the fork has a decider, with `decide: true` (+ `notes`) or free text (`allowCustom`) to delegate to the decider chain. A delegation that yields no valid branch routes to `on_error` when set; otherwise the parent is asked once more, accepting only the options. Optional `ask_timeout_s` closes the question after that many seconds.
+- **Fallback** — used when the fork cannot ask (detached run, or `ask: false`) or its question times out: `ask_default` when declared; else the fork's decider chain when it has a decider (step `agent:` / `decider:`, flow `decider:` / `decision_agent:`, or the setting `flows.decider`; `flows.decisionAgent` alone does not count); else a soft failure that routes to `on_error` when set and otherwise hard-fails the run, naming the fork. A fork never takes its first option by default.
 
-Full reference: [flows.md → Fork Step](flows.md#fork-step), [Fork free text](flows.md#fork-free-text).
+Full reference: [flows.md → Fork Step](flows.md#fork-step), [Fork fallback](flows.md#fork-fallback), [Fork free text](flows.md#fork-free-text).
 
 
 ```yaml
@@ -489,22 +497,27 @@ Full reference: [flows.md → Fork Step](flows.md#fork-step), [Fork free text](f
     Choose the best strategy based on: ${{result.analyzer.summary}}
   allowCustom: false      # optional — parent may answer with free text (needs a decider)
   multiSelect: false      # optional — allow selecting multiple options
-  ask_timeout_s: 600      # optional, with ask_default — parent-attached runs only
-  ask_default: Fast path (minimal change)
+  ask: true               # optional — default true; false = never ask, use the fallback
+  ask_timeout_s: 600      # optional, requires ask_default — parent-attached runs only
+  ask_default: Fast path (minimal change)  # optional — the fork's first fallback
+  ask_context:            # optional — payload shown with the question
+    findings: ${{result.analyzer.summary}}
 ```
 
 | Field | Required | Description |
 |-------|----------|-------------|
 | `id` | Yes | Unique step identifier. |
-| `question` | Yes | Question sent to the parent session (or decider in a detached autonomous run). Template string. |
+| `question` | Yes | Question sent to the parent session (or to the decider when the fork falls back to it). Template string. |
 | `options` | Yes | List of choice strings. |
 | `branches` | Yes | Map of option text → target step ID. Keys must match options **exactly**. |
-| `agent` | No | Decision agent for this fork (autonomous mode, parent delegation via `decide`, `allowCustom` free text). Without it: flow `decision_agent:` → `flows.decisionAgent` → `flow-decision`. |
-| `task` | No | Context for the auto-deciding agent. Template string. |
+| `agent` | No | Decision agent for this fork's decider chain (fallback, parent delegation via `decide`, `allowCustom` free text). Without it: flow `decision_agent:` → `flows.decisionAgent` → `flow-decision`. |
+| `task` | No | Context for the decision agent. Template string. |
 | `allowCustom` | No | Lets the parent answer with free text, which the decider chain maps to a branch; if it cannot, the fork routes to `on_error` when set, else the parent is asked once more with options only. Accepted when the fork has `agent:`, a `decider:` chain (step or flow), the flow has `decision_agent:`, or `flows.decider` is set; otherwise validation only warns. |
 | `multiSelect` | No | Allow multiple selections. Each selected branch runs exactly once, sequentially; unselected branches get synthetic skipped results; execution continues after the branches. The selected options are joined and passed as context. |
+| `ask` | No | `true` lets the fork ask the parent in a parent-attached run; `false` never asks and uses the fallback. Defaults to the flow's `ask:`, else `true`. `ask: false` without `ask_default`, a decider (step or flow level) or `on_error` is a validation error. |
 | `ask_timeout_s` | No | Parent-attached runs: seconds (integer 1–86400) until the question closes and the fork takes `ask_default`. Requires `ask_default`. |
-| `ask_default` | No | Option taken on timeout (a list only with `multiSelect`). Must be among `options`. Requires `ask_timeout_s`. |
+| `ask_default` | No | The fork's first fallback: option taken when the fork cannot ask or its question times out (a list only with `multiSelect`). Must be among `options`. May be declared without `ask_timeout_s`. |
+| `ask_context` | No | Mapping of name → template, expanded when the fork asks and shown to the parent as the question's `payload` in its context block (see [flows.md → Question context block](flows.md#question-context-block)). Templates are validated like `task` templates. |
 
 **Fork context injection:** The chosen option, the reply's notes, and decision source (user or agent) are automatically injected into the branch step's system prompt — no manual wiring needed.
 
@@ -540,6 +553,7 @@ Run a TypeScript handler exactly like a [code step](#7-code-step), then route on
 | `max_iterations` | No | Required only when a branch target points to an earlier step (a loop). Caps loop-backs, not passes: the body runs at most N + 1 times. See [Loops](#5-loops). |
 | `timeout` | No | Soft deadline in milliseconds. |
 | `on_error` | No | Step ID to route to on soft failure (later in file order). Halts the flow when unset. |
+| `writes_context` | No | Declared [run-context](flows.md#run-context) keys this step may write. Undeclared keys and use on a fan-out target are validation errors; two unordered steps writing one key only warn (last to complete wins). Applied only when the step completes `complete`. |
 
 **Handler contract.** Identical to a [code step](#7-code-step) — same handler path (`<flow-dir>/<id>.ts` co-located beside `flow.yaml`, or explicit `target:`), same `inputs`/`outputs`, same soft/hard failure model and value coercion. The handler ADDITIONALLY returns a reserved `branch: string` key:
 
@@ -569,6 +583,7 @@ export default async function (
 |-----------|---------|
 | Fewer than 2 `branches` | Validation error — use a plain `code` step. |
 | `branch` declared in `outputs:` | Validation error — `branch` is reserved. |
+| `ask:` declared (also on a plain `code` step) | Validation error — a code node asks exactly when its handler calls `ctx.parent.ask`. |
 | Handler return omits `branch`, or `branch` is not a string | Soft failure naming the reserved `branch` output. |
 | Handler throw, timeout, or return-contract violation | Soft failure — routes to `on_error`, or halts when unset. |
 | Returned `branch` not in `branches:` | **Hard** failure — halts the flow even with `on_error`. |
@@ -603,6 +618,8 @@ An agent evaluates options and calls `finish({ branch: "chosen" })` to select th
 | `branches` | Yes | Map of branch name → target step ID. |
 | `multi` | No | `true` lets the agent choose zero or more branches with `finish({ branches })`. See [Multi-route decisions](#multi-route-decisions). |
 | `max_iterations` | No | Required only when a branch target points to an earlier step (a loop). Caps loop-backs, not passes: the body runs at most N + 1 times. See [Loops](#5-loops). |
+| `ask` | No | `true` gives the decision agent `ask_parent` in a parent-attached run. Defaults to the flow's `ask:`, else `false`. |
+| `writes_context` | No | Declared [run-context](flows.md#run-context) keys this step may write, via `finish({ context: { key: value } })` (typed per the declaration; an invalid value fails the `finish` call; omitted keys keep their value). Undeclared keys and use on a fan-out target are validation errors; two unordered steps writing one key only warn (last to complete wins). Applied only when the step completes `complete`. |
 
 The guard injects the branch names into the `finish` tool parameters as a union type. The agent must pick one of the declared branch names. A missing or invalid `branch` soft-fails the step: `on_error` routes it, else the flow halts. An `agent-decision` may loop by pointing a branch at an earlier step — see [Loops](#5-loops).
 
@@ -775,6 +792,7 @@ Run a TypeScript handler function in-process. Use for deterministic logic that d
 | `blockedBy` | No | Step IDs that must complete before this step runs. |
 | `on_error` | No | Step ID to route to on soft failure. Must be later in file order. |
 | `timeout` | No | Soft deadline in milliseconds. When exceeded the engine aborts `ctx.signal` and the step soft-fails. |
+| `writes_context` | No | Declared [run-context](flows.md#run-context) keys this step may write. Undeclared keys and use on a fan-out target are validation errors; two unordered steps writing one key only warn (last to complete wins). Applied only when the step completes `complete`. |
 
 **Handler contract**
 
@@ -804,6 +822,12 @@ export default async function (input: Input, ctx: CodeNodeContext): Promise<Outp
 | `flowName` | `string` | Name of the running flow. |
 | `stepId` | `string` | The step’s `id`. |
 | `task` | `string` | The task string passed when the flow was invoked. |
+| `context.get(key)` | `(key) => unknown` | Current value of a declared run-context key or `changes`, including this node's unapplied writes. |
+| `context.set(key, value)` | `(key, value) => void` | Writes a key listed in the step's `writes_context`. Throws for any other key, for `changes`, or for a value of the wrong type (an uncaught throw is a soft failure). Applied only when the node completes. |
+| `parent.ask(spec)` | `(CodeAskSpec) => Promise<CodeAskResult>` | Asks the parent. Invalid arguments throw synchronously; the promise never rejects and resolves `reply`, `timeout`, `cancel` or `no-parent` (detached run). No `ask` switch applies. |
+| `parent.tell(text)` | `(text) => boolean` | One-way message, delivered in the next `flow:mail`; `false` in a detached run. |
+
+Full reference and example: [flows.md → Run context and the parent in code nodes](flows.md#run-context-and-the-parent-in-code-nodes).
 
 **Return contract:** the returned object must contain **exactly** the declared `outputs` — every declared key present, no undeclared extras. A step with no `outputs` must return `{}`. A missing or extra key is a soft failure naming the offending key.
 
@@ -825,6 +849,8 @@ Template content:
 - `interface Input` derived from the step’s `inputs`
 - `interface Output` derived from the step’s `outputs`
 - A default-export stub with a `// TODO` body returning placeholder output values
+- A commented `ctx.parent.ask` example handling all four `via` values (`reply`, `timeout`, `cancel`, `no-parent`), plus a `ctx.parent.tell` line
+- When the flow declares `context:`: `interface ContextValues { … }` (every declared key, typed), `type Writable = …` (the step's `writes_context` keys, or `never`), and a `Ctx` type whose `context` has `get<K extends keyof ContextValues>` / `set<K extends Writable>`; the handler's `ctx` is typed `Ctx`
 
 Workflow: copy the `.ts.default`, drop `.default`, implement the body.
 
@@ -870,6 +896,7 @@ Template expressions `${{...}}` are expanded in `task`, `inputs` values, and `qu
 | `${{result.STEP_ID.fullOutput}}` | Full raw output text. Use sparingly — can be very large. |
 | `${{result.STEP_ID.OUTPUTNAME}}` | A declared typed output (from an agent's or code step's `outputs:`), held under the result's `outputs`. A produced file path is conveyed this way as a `*_path` output. |
 | `${{flow.input.NAME}}` | A declared flow input (see [Typed flow inputs](#typed-flow-inputs)). Validation error unless `inputs:` declares `NAME`. |
+| `${{context.KEY}}` | A declared run-context key: current value, else its `default`, else `""` (see [flows.md → Run Context](flows.md#run-context)). Validation error unless `context:` declares `KEY` (`changes` is always allowed). |
 | `${{loop.STEP_ID.iteration}}` | Current iteration count of a loop decision step. |
 | `${{loop.STEP_ID.max}}` | Max iterations configured for a loop decision step. |
 | `${{item}}` / `${{item.FIELD}}` / `${{item_index}}` | Current item, one of its fields, and its 0-based index — only in a [fan-out](#multi-route-decisions) target. |

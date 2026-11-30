@@ -12,7 +12,6 @@ import { join } from "node:path";
 import type { AgentConfig, FlowConfig, FlowResult } from "./types.js";
 import { discoverAll, resolvePackageRoot } from "./discovery.js";
 import { getModelRuntime } from "./model-runtime.js";
-import { isAutonomousMode, setAutonomousMode } from "../autonomous-mode.js";
 import { registerAskUserTool } from "./tools/ask-user.js";
 import {
   registerExtraSkillsDir,
@@ -28,7 +27,7 @@ import { FlowManager } from "./flow-manager.js";
 import { HeadlessFlowIOAdapter } from "./flow-io-tui.js";
 import { registerFlowRunTool, type DispatchOutcome } from "./tools/flow-run.js";
 import { registerFlowControlTool } from "./tools/flow-control.js";
-import { validateFlowInput } from "./flow-execution.js";
+import { parentRequiredError, validateFlowInput } from "./flow-execution.js";
 import { emitPromptAndAwait } from "./flow-prompt.js";
 import { TuiFlowObserver, EventEmitObserver, setupFlowTui } from "./flow-tui.js";
 import { findOrphanedRun } from "./flow-persist.js";
@@ -43,6 +42,8 @@ export type {
   TemplateContext,
   ArchitectMeta,
   CardConfig,
+  CodeAskResult,
+  CodeAskSpec,
   CodeNodeContext,
   CodeNodeHandler,
   FailureOutcome,
@@ -269,7 +270,6 @@ export function activate(pi: ExtensionAPI) {
           return skills.find(s => s.name === skillName) ?? skills[0];
         } catch { return undefined; }
       },
-      isAutonomous: () => isAutonomousMode(),
     },
     new HeadlessFlowIOAdapter(), // Detached runs never prompt a human (change: add-flow-parent-mailbox)
     [eventEmitObserver],         // EventEmitObserver always active; TuiFlowObserver added if hasUI
@@ -516,6 +516,12 @@ export function activate(pi: ExtensionAPI) {
           return;
         }
 
+        const parentError = parentRequiredError(flow, sessionHasUI);
+        if (parentError) {
+          pi.events.emit("flow:notify", { message: parentError, level: "error" });
+          return;
+        }
+
         let task = args || "";
         if (flow.task_required && !task.trim()) {
           const prompt = flow.task_prompt || `Describe what you want ${name} to do:`;
@@ -581,6 +587,8 @@ export function activate(pi: ExtensionAPI) {
     // Typed inputs are a pre-start check (typed-flow-input: the run does not start).
     const inputError = validateFlowInput(flowConfig, opts?.flowInput);
     if (inputError) return reject(inputError);
+    const parentError = parentRequiredError(flowConfig, opts?.notifyParent === true);
+    if (parentError) return reject(parentError);
     try {
       return await flowManager.start({
         flow: flowConfig, flowName, task: opts?.task ?? "", flowInput: opts?.flowInput,
@@ -666,11 +674,6 @@ export function activate(pi: ExtensionAPI) {
     else reconcileOrphanedFlow("user-abort");
   });
 
-  // External autonomous mode toggle (e.g., from dashboard bridge)
-  pi.events.on("flow:toggle-autonomous", () => {
-    setAutonomousMode(!isAutonomousMode());
-    pi.events.emit("flow:autonomous-mode-changed", { enabled: isAutonomousMode() });
-  });
 
   // Provide spawn context for subagent sessions
   pi.events.on("flow:get-spawn-context", (data: any) => {

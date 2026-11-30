@@ -40,7 +40,7 @@ const run = (status: "blocked" | "error" | "complete", onError: boolean, events:
   runFaux({
     flow: parseFlowYamlString(FLOW(onError), "<t>"),
     agents: ["worker", "judge"].map((n) => parseAgentString(agentMd(n), "<t>")),
-    isAutonomous: () => true,
+
     onDecision: (e) => events.push(e),
     responder: (t) => /GATE/.test(t)
       ? scriptFinish({ status, summary: "cannot tell", branch: "go" })

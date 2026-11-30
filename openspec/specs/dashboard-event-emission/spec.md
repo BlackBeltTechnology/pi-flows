@@ -5,7 +5,9 @@
 Defines the contract by which `pi-flows` emits `flow:*` lifecycle events that are observable by `pi-agent-dashboard` (and any other dashboard observer). The capability covers which lifecycle phases MUST emit an event whose name is wired through the dashboard's `FLOW_EVENT_MAP`, what payloads those events carry, how `pi-flows` declares its peer dependencies for the dashboard integration, and where contributors find the architectural rationale for the split between this engine repo and the dashboard's React reaction code.
 
 In short: any architect or summary lifecycle state that a dashboard user is expected to see SHALL be reachable via a mapped event, and the integration surface SHALL be documented and pinned.
+
 ## Requirements
+
 ### Requirement: Summary lifecycle has matched start-and-ready events
 
 The `pi-flows` summary generation lifecycle SHALL emit a `flow:summary-started` event when generation begins, in addition to the existing `flow:summary-ready` emitted on completion. The dashboard's `FLOW_EVENT_MAP` already wires `flow:summary-started → flow_summary_started`; pi-flows currently never emits it, leaving the dashboard unable to show a "generating summary…" intermediate state.
@@ -175,14 +177,14 @@ The static flow preview (pre-run diagram) SHALL determine loop arrows by detecti
 
 ### Requirement: Live flow lifecycle events carry a run identity
 
-Every live `flow:*` lifecycle event in the run-scoped set SHALL carry a run identity that is stable for the duration of one flow run and distinct across runs. The run-scoped set is the eleven channels `flow:flow-started`, `flow:agent-started`, `flow:agent-complete`, `flow:assistant-text`, `flow:thinking-text`, `flow:subagent-tool-call`, `flow:subagent-tool-result`, `flow:auto-decision`, `flow:loop-iteration`, `flow:agent-error`, and `flow:complete`. The run id SHALL be additive on the payload; existing consumers that do not read it SHALL be unaffected. The identity SHALL be present in headless/RPC sessions, not only under a TUI.
+Every live `flow:*` lifecycle event in the run-scoped set SHALL carry a run identity that is stable for the duration of one flow run and distinct across runs. The run-scoped set is the thirteen channels `flow:flow-started`, `flow:agent-started`, `flow:agent-complete`, `flow:assistant-text`, `flow:thinking-text`, `flow:subagent-tool-call`, `flow:subagent-tool-result`, `flow:auto-decision`, `flow:loop-iteration`, `flow:agent-error`, `flow:question`, `flow:answer`, and `flow:complete`. The run id SHALL be additive on the payload; existing consumers that do not read it SHALL be unaffected. The identity SHALL be present in headless/RPC sessions, not only under a TUI.
 
 `flow:prompt-request` is OUT OF SCOPE: its only emit site is the pre-run task prompt, which fires before a run exists (no identity to stamp); real in-run prompts travel a different channel. `flow:summary-started` / `flow:summary-ready` are also OUT OF SCOPE (emitted by a separate sub-extension, post-run). A follow-up change may extend the run id to them.
 
 #### Scenario: All run-scoped events of one run share the id
 
 - **WHEN** a single flow run emits its lifecycle events
-- **THEN** every one of the eleven run-scoped `flow:*` payloads for that run SHALL carry the same run id
+- **THEN** every one of the thirteen run-scoped `flow:*` payloads for that run SHALL carry the same run id
 
 #### Scenario: Two runs are distinguishable
 
@@ -207,4 +209,3 @@ Every live `flow:*` lifecycle event in the run-scoped set SHALL carry a run iden
 
 - **WHEN** an orphaned run is reconciled and a synthesized `FlowResult` is emitted
 - **THEN** that result SHALL carry the orphaned run's id (read from the persisted record), not a live run's id
-

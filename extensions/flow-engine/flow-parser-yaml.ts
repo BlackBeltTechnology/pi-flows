@@ -6,6 +6,7 @@
 // ---------------------------------------------------------------------------
 
 import type {
+  ContextKeyDecl,
   FlowConfig,
   FlowInputDecl,
   FlowStep,
@@ -63,6 +64,9 @@ export function parseFlowYamlString(content: string, source: string): FlowConfig
     ...(inputs ? { inputs } : {}),
     ...(doc.decision_agent ? { decision_agent: String(doc.decision_agent) } : {}),
     ...(doc.decider !== undefined ? { decider: parseDecider(doc.decider, source) } : {}),
+    ...(doc.ask !== undefined ? { ask: parseAsk(doc.ask, `Flow (${source})`) } : {}),
+    ...(doc.parent !== undefined ? { parent: parseParent(doc.parent, source) } : {}),
+    ...(doc.context !== undefined ? { context: parseContextDecls(doc.context, source) } : {}),
     steps,
     source,
   };
@@ -124,6 +128,82 @@ function parseStep(raw: any, index: number, source: string): FlowStep {
     );
   }
 
+  if (raw.ask !== undefined && (stepType === "code" || stepType === "code-decision")) {
+    throw new Error(
+      `Step "${id}": "ask" is not allowed on ${stepType} steps — a code node asks exactly when its handler calls ctx.parent.ask: ${source}`,
+    );
+  }
+
+  if (raw.writes_context !== undefined && stepType === "fork") {
+    throw new Error(`Step "${id}": writes_context is not allowed on fork steps: ${source}`);
+  }
+
+  const step = parseTypedStep(stepType, raw, id, source);
+  if (raw.ask !== undefined) (step as { ask?: boolean }).ask = parseAsk(raw.ask, `Step "${id}" (${source})`);
+  if (raw.writes_context !== undefined) {
+    const w = raw.writes_context;
+    if (!Array.isArray(w) || w.some((k: unknown) => typeof k !== "string")) {
+      throw new Error(`Step "${id}": writes_context must be a list of context key names: ${source}`);
+    }
+    (step as { writes_context?: string[] }).writes_context = w.map(String);
+  }
+  return step;
+}
+
+const CONTEXT_TYPES = new Set(["string", "number", "boolean", "object", "array"]);
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+
+/** Does `value` have the declared context type? (change: flow-context-and-parent-asks) */
+export function matchesContextType(value: unknown, type: ContextKeyDecl["type"]): boolean {
+  switch (type) {
+    case "string": return typeof value === "string";
+    case "number": return typeof value === "number" && Number.isFinite(value);
+    case "boolean": return typeof value === "boolean";
+    case "array": return Array.isArray(value);
+    case "object": return !!value && typeof value === "object" && !Array.isArray(value);
+  }
+}
+
+/** Parse the flow-level `context:` key list (change: flow-context-and-parent-asks). */
+function parseContextDecls(raw: unknown, source: string): ContextKeyDecl[] {
+  const where = `Flow context (${source})`;
+  if (!Array.isArray(raw)) throw new Error(`${where}: context must be a list of { name, type?, description?, default? }`);
+  const seen = new Set<string>();
+  return raw.map((entry: any) => {
+    const name = entry?.name;
+    if (typeof name !== "string" || !IDENTIFIER.test(name)) {
+      throw new Error(`${where}: context key name ${JSON.stringify(name)} must be a valid JavaScript identifier`);
+    }
+    if (name === "changes") throw new Error(`${where}: "changes" is a reserved context key (the engine records file changes there)`);
+    if (seen.has(name)) throw new Error(`${where}: duplicate context key "${name}"`);
+    seen.add(name);
+    const type = entry.type ?? "string";
+    if (!CONTEXT_TYPES.has(type)) throw new Error(`${where}: context key "${name}" has unknown type "${type}" (use string|number|boolean|object|array)`);
+    const decl: ContextKeyDecl = { name, type };
+    if (entry.description !== undefined) decl.description = String(entry.description);
+    if (entry.default !== undefined) {
+      if (!matchesContextType(entry.default, type)) {
+        throw new Error(`${where}: default of context key "${name}" is not a ${type}`);
+      }
+      decl.default = entry.default;
+    }
+    return decl;
+  });
+}
+
+/** `parent: required | optional` (change: flow-context-and-parent-asks). */
+function parseParent(value: unknown, source: string): "required" | "optional" {
+  if (value === "required" || value === "optional") return value;
+  throw new Error(`Flow (${source}): parent must be required or optional, got ${JSON.stringify(value)}`);
+}
+
+/** The ask switch is a boolean (change: flow-context-and-parent-asks). */
+function parseAsk(value: unknown, where: string): boolean {
+  if (value === true || value === false) return value;
+  throw new Error(`${where}: ask must be true or false, got ${JSON.stringify(value)}`);
+}
+
+function parseTypedStep(stepType: string, raw: any, id: string, source: string): FlowStep {
   switch (stepType) {
     case "agent": return parseAgentStep(raw, source);
     case "code": return parseCodeStep(raw, source);
@@ -186,24 +266,31 @@ function parseForkStep(raw: any, source: string): ForkStep {
   if (raw.task) step.task = String(raw.task);
   if (raw.on_error) step.on_error = String(raw.on_error);
   parseForkAsk(raw, step, source);
+  if (raw.ask_context !== undefined) {
+    const ac = raw.ask_context;
+    if (!ac || typeof ac !== "object" || Array.isArray(ac)) {
+      throw new Error(`Fork "${raw.id}" (${source}): ask_context must be a mapping of name -> template`);
+    }
+    step.ask_context = Object.fromEntries(Object.entries(ac).map(([k, v]) => [k, String(v)]));
+  }
 
   return step;
 }
 
 /**
- * Fork `ask_timeout_s` + `ask_default` (parent-attached runs): both or
- * neither; timeout an integer 1..86400; default among the options (each entry
- * of a list for multiSelect). See change: add-flow-parent-mailbox.
+ * Fork `ask_timeout_s` + `ask_default`: a timeout needs a default; a default
+ * alone is the fork's first fallback (change: flow-context-and-parent-asks).
+ * Timeout an integer 1..86400; default among the options (each entry of a
+ * list for multiSelect). See change: add-flow-parent-mailbox.
  */
 function parseForkAsk(raw: any, step: ForkStep, source: string): void {
   const hasT = raw.ask_timeout_s !== undefined;
   const hasD = raw.ask_default !== undefined;
   if (!hasT && !hasD) return;
   const where = `Fork "${raw.id}" (${source})`;
-  if (!hasT) throw new Error(`${where}: ask_default needs ask_timeout_s`);
   if (!hasD) throw new Error(`${where}: ask_timeout_s needs ask_default`);
-  const t = Number(raw.ask_timeout_s);
-  if (!Number.isInteger(t) || t < 1 || t > 86400) {
+  const t = hasT ? Number(raw.ask_timeout_s) : undefined;
+  if (t !== undefined && (!Number.isInteger(t) || t < 1 || t > 86400)) {
     throw new Error(`${where}: ask_timeout_s must be an integer from 1 to 86400`);
   }
   const d: string[] = Array.isArray(raw.ask_default) ? raw.ask_default.map(String) : [String(raw.ask_default)];
@@ -212,7 +299,7 @@ function parseForkAsk(raw: any, step: ForkStep, source: string): void {
   if (bad.length || d.length === 0) {
     throw new Error(`${where}: ask_default must be one of the options (${step.options.join(", ")}), got ${bad.join(", ") || "nothing"}`);
   }
-  step.ask_timeout_s = t;
+  if (t !== undefined) step.ask_timeout_s = t;
   step.ask_default = Array.isArray(raw.ask_default) ? d : d[0];
 }
 

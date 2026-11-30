@@ -97,7 +97,7 @@ describe("built-in flow-decision agent (parsed from disk)", () => {
     const flow: FlowConfig = {
       name: "f", description: "d", source: "<t>",
       steps: [
-        { stepType: "fork", id: "fk", question: "q?", options: ["yes"], branches: { yes: "next" } },
+        { stepType: "agent-decision", id: "fk", task: "q?", branches: { yes: "next", no: "next" } } as any,
         { stepType: "agent", id: "next", agent: "worker", task: "n" },
       ],
     };
@@ -106,7 +106,7 @@ describe("built-in flow-decision agent (parsed from disk)", () => {
       flow,
       agents: [builtin, makeAgent({ name: "worker" })],
       responder: () => scriptFinish({ status: "complete", summary: "d", branch: "yes" }),
-      isAutonomous: () => true,
+
       onAgentStarted: (name, _s, resolvedModel) => { if (name === "flow-decision" && resolvedModel) used.push(resolvedModel); },
     });
     expect(r.results.next.status).toBe("complete");

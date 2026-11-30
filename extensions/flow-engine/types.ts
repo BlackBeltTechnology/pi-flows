@@ -181,6 +181,22 @@ export interface DecisionEvent {
   routeError?: string;
 }
 
+/** A declared run-context key (change: flow-context-and-parent-asks). */
+export interface ContextKeyDecl {
+  name: string;
+  type: "string" | "number" | "boolean" | "object" | "array";
+  description?: string;
+  default?: unknown;
+}
+
+/** One file change made through `edit` / `write`, recorded in the built-in `changes` key. */
+export interface ChangeEntry {
+  step: string;
+  item?: number;
+  path: string;
+  patch: string;
+}
+
 export interface FlowConfig {
   name: string;
   description: string;
@@ -190,6 +206,9 @@ export interface FlowConfig {
   inputs?: Record<string, FlowInputDecl>; // Optional typed flow-input schema
   decision_agent?: string; // Agent for decision steps without their own agent:
   decider?: DeciderSpec; // Default decider chain for decision steps without their own
+  ask?: boolean; // Default ask switch for agent / agent-decision / fork steps (change: flow-context-and-parent-asks)
+  parent?: "required" | "optional"; // required → a detached start is declined before any step runs
+  context?: ContextKeyDecl[]; // Declared run-context keys, read as ${{context.KEY}}
   steps: FlowStep[];
   source: string; // File path where this flow was discovered
 }
@@ -225,6 +244,8 @@ export interface AgentStep {
   inputs?: Record<string, string>; // Named inputs wired from template expressions
   blockedBy?: string[]; // Step IDs that must complete before this step runs
   on_error?: string; // Route to step ID on error (soft failure)
+  ask?: boolean; // Ask switch: false → no ask_parent tool (change: flow-context-and-parent-asks)
+  writes_context?: string[]; // Declared run-context keys this step may write
 }
 
 export interface ForkStep {
@@ -235,21 +256,27 @@ export interface ForkStep {
   branches: Record<string, string>; // option -> step ID mapping
   allowCustom?: boolean;  // Appends "Other (describe)" option. Custom freetext routes through the fork's agent. Requires agent: field.
   multiSelect?: boolean;
-  on_error?: string;      // Route to step ID when the decider chain is exhausted (autonomous / auto-decide)
-  agent?: string;         // Agent to use when auto-deciding (autonomous mode)
+  on_error?: string;      // Route to step ID when the fork gets no answer and its fallback is exhausted
+  agent?: string;         // Decision agent (fallback, parent delegation, free text)
   task?: string;          // Context/task for the agent when auto-deciding
-  decider?: DeciderSpec;  // Decider chain for autonomous / auto-decide / "Other"
+  decider?: DeciderSpec;  // Decider chain for the fallback / parent delegation / free text
   state?: Record<string, string>; // Template-expanded classifier state (default { task })
   branchMeans?: Record<string, string>; // label -> criterion, from the `{ to, means }` branch form
   /** Parent-attached runs: seconds until the question closes with `ask_default` (change: add-flow-parent-mailbox). */
   ask_timeout_s?: number;
-  /** Option (or list of options for multiSelect) taken on timeout. */
+  /** Option (or list of options for multiSelect): taken on timeout, and the first fallback. */
   ask_default?: string | string[];
+  /** Ask switch: false → never asks, resolves through its fallback (change: flow-context-and-parent-asks). */
+  ask?: boolean;
+  /** Payload templates attached to the fork's question (name → template). */
+  ask_context?: Record<string, string>;
 }
 
 export interface AgentDecisionStep {
   stepType: "agent-decision";
   id: string;
+  ask?: boolean; // Ask switch (default false): true → the decision agent gets ask_parent
+  writes_context?: string[]; // Declared run-context keys this step may write
   agent?: string; // Agent to dispatch for decision (default: flow decision_agent → flows.decisionAgent → flow-decision)
   task: string; // Task for the decision agent
   branches: Record<string, string>; // branch label -> step ID mapping
@@ -271,6 +298,7 @@ export interface CodeStep {
   blockedBy?: string[]; // Step IDs that must complete before this step runs
   on_error?: string; // Route to step ID on error (soft failure)
   timeout?: number; // Optional soft timeout in milliseconds
+  writes_context?: string[]; // Declared run-context keys this step may write
 }
 
 /**
@@ -293,6 +321,7 @@ export interface CodeDecisionStep {
   on_error?: string; // Route to step ID on a soft failure (handler error/timeout/missing branch)
   max_iterations?: number; // Required only when a branch forms a backward (loop) edge
   timeout?: number; // Optional soft timeout in milliseconds
+  writes_context?: string[]; // Declared run-context keys this step may write
   multi?: boolean; // Zero or more branches (change: multi-route-decisions)
   branchFanout?: Record<string, BranchFanout>; // label -> fan-out declaration
 }
@@ -300,6 +329,10 @@ export interface CodeDecisionStep {
 // ---- Agent execution results ----------------------------------------------
 
 export interface AgentResult {
+  /** Run-context writes of this step, applied only if it completes (change: flow-context-and-parent-asks). */
+  contextWrites?: Record<string, unknown>;
+  /** File changes made through `edit` / `write` (fan-out aggregates carry the item index). */
+  changes?: Array<{ path: string; patch: string; item?: number }>;
   success: boolean;
   output: string; // Raw full output text
   stderr: string; // Subprocess stderr (for diagnostics)
@@ -381,6 +414,7 @@ export interface FlowResult {
   status?: "success" | "error" | "aborted" | "rejected";
   runId?: string; // engine-minted run identity — absent on legacy results / dispatch rejections
   reason?: string; // human-readable cause — set on "rejected" (byte-identical to the command-path text)
+  context?: Record<string, unknown>; // final run context incl. `changes` (change: flow-context-and-parent-asks)
 }
 
 // ---- Template context for variable expansion ------------------------------
@@ -395,6 +429,8 @@ export interface TemplateContext {
   flowInput?: Record<string, unknown>;
   /** Fan-out instance: `${{item}}`, `${{item.<field>}}`, `${{item_index}}`. */
   item?: { value: unknown; index: number };
+  /** Run context: `${{context.KEY}}` (change: flow-context-and-parent-asks). */
+  context?: Record<string, unknown>;
 }
 
 // ---- Persisted flow-event record ------------------------------------------
@@ -426,7 +462,39 @@ export interface CodeNodeContext {
   flowName: string; // Name of the containing flow
   stepId: string; // ID of this step
   task: string; // Overall flow task text
+  /** Run context: `get` any declared key or `changes`; `set` only the step's writes_context keys. */
+  context: {
+    get(key: string): unknown;
+    set(key: string, value: unknown): void;
+  };
+  /** The parent session: `ask` never rejects; `tell` is one-way (change: flow-context-and-parent-asks). */
+  parent: {
+    ask(spec: CodeAskSpec): Promise<CodeAskResult>;
+    tell(text: string): boolean;
+  };
 }
+
+/** A code node's question to the parent. Invalid arguments throw synchronously. */
+export interface CodeAskSpec {
+  question: string;
+  options?: string[];
+  multiSelect?: boolean;
+  allowCustom?: boolean;
+  /** Seconds until the question closes with `default` (needs `default` to return one). */
+  timeoutS?: number;
+  default?: string;
+  /** Facts for the parent, shown in the question's context block. */
+  context?: Record<string, unknown>;
+  /** Abort to withdraw the question (resolves `{ via: "cancel" }`). */
+  signal?: AbortSignal;
+}
+
+/** How a code node's question ended. */
+export type CodeAskResult =
+  | { via: "reply"; answer: string | string[]; notes?: string }
+  | { via: "timeout"; answer?: string | string[] }
+  | { via: "cancel" }
+  | { via: "no-parent" };
 
 /**
  * Generic handler type for code nodes.

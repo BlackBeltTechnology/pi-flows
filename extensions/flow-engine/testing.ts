@@ -12,8 +12,9 @@
  * `__tests__/faux-harness.ts`.
  *
  * Public surface: the faux runners (`runFauxFlow`, `runFaux`, `spawnFaux`),
- * the scripting verbs (`scriptFinish`, `scriptToolThenFinish`, `scriptError`,
- * `scriptSlowText`), helpers (`makeAgent`, `lastUserText`), the flow loader
+ * the scripting verbs (`scriptFinish`, `scriptToolThenFinish`, `scriptAskParent`, `scriptError`,
+ * `scriptSlowText`), the scripted faux `parent` (`FauxParent`, `FauxRunResult`),
+ * helpers (`makeAgent`, `lastUserText`), the flow loader
  * (`parseFlowYamlString`), and supporting types. The engine entrypoints
  * `runFlow` / `spawnAgent` are intentionally NOT exported — the faux runners
  * wrap them, so the committed public API is the scripted-faux-testing
@@ -40,6 +41,7 @@ import type { Skill } from "@earendil-works/pi-coding-agent";
 import { spawnAgent, type SpawnOptions } from "./execution.js";
 import { runFlow, type FlowRunOptions } from "./flow-execution.js";
 import { parseFlowYamlString } from "./flow-parser-yaml.js";
+import { FlowMailbox, type OpenQuestion, type QuestionResult } from "./flow-mailbox.js";
 import type { AgentConfig, AgentResult, FlowConfig, FlowResult } from "./types.js";
 
 export type { FauxResponseStep, AgentConfig, AgentResult, FlowConfig, FlowResult };
@@ -234,6 +236,83 @@ export function scriptToolThenFinish(
   ];
 }
 
+/** A faux agent turn that calls `ask_parent` (needs an attached run: pass `parent`). */
+export function scriptAskParent(args: JsonObject): FauxResponseStep {
+  return fauxAssistantMessage([fauxToolCall("ask_parent", args)]);
+}
+
+// ---- faux parent --------------------------------------------------------------
+
+/** A question the run opened, with how it closed (absent while still open). */
+export type FauxQuestion = OpenQuestion & { closed?: QuestionResult };
+
+/**
+ * What the scripted parent does with one question: reply, delegate a fork to
+ * its decider, force a timeout (the question's `default`, no real waiting),
+ * cancel, or `undefined` to leave it open.
+ */
+export type FauxParentReply =
+  | { answer: string | string[]; notes?: string }
+  | { decide: true; notes?: string }
+  | "timeout"
+  | "cancel"
+  | undefined;
+
+/** Scripted parent session: called once per opened question. */
+export type FauxParent = (q: FauxQuestion) => FauxParentReply | Promise<FauxParentReply>;
+
+/** A `ctx.parent.tell` message from a code node. */
+export interface FauxTell { stepId: string; text: string }
+
+/** A faux run's FlowResult plus what the run asked, told and wrote. */
+export type FauxRunResult = FlowResult & {
+  questions: FauxQuestion[];
+  tells: FauxTell[];
+  /** Final run context: declared keys plus the built-in `changes`. */
+  context: Record<string, unknown>;
+};
+
+/** A real mailbox bound to the run, answered by the scripted parent. */
+function attachFauxParent(parent: FauxParent | undefined, flowName: string) {
+  const questions: FauxQuestion[] = [];
+  const tells: FauxTell[] = [];
+  if (!parent) return { questions, tells, options: {} as Partial<FlowRunOptions>, close: () => undefined };
+  const runId = `faux-${Math.random().toString(36).slice(2, 10)}`;
+  let opened: FauxQuestion | undefined;
+  const mailbox: FlowMailbox = new FlowMailbox({
+    onQuestion: (q) => {
+      const rec: FauxQuestion = { ...q };
+      questions.push(rec);
+      opened = rec;
+      // Answer after the asker has parked (never inside its own ask call).
+      void Promise.resolve()
+        .then(() => parent(rec))
+        .then((r) => {
+          if (r === undefined) return;
+          if (r === "timeout" || r === "cancel") mailbox.closeQuestion(q.question_id, r);
+          else if ("decide" in r) mailbox.reply({ question_id: q.question_id, decide: true, notes: r.notes });
+          else mailbox.reply({ question_id: q.question_id, answer: r.answer, notes: r.notes });
+        });
+    },
+  });
+  mailbox.startRun(runId, flowName);
+  const ask: NonNullable<FlowRunOptions["parent"]>["ask"] = async (spec, signal) => {
+    opened = undefined;
+    const pending = mailbox.ask(runId, spec, signal);
+    const rec = opened as FauxQuestion | undefined; // set synchronously by onQuestion
+    const r = await pending;
+    if (rec) rec.closed = r;
+    return r;
+  };
+  const tell = (stepId: string, text: string) => { tells.push({ stepId, text }); return true; };
+  return {
+    questions,
+    tells,
+    options: { parent: { runId, ask, tell } } as Partial<FlowRunOptions>,
+    close: () => mailbox.dispose(),
+  };
+}
+
 /** A provider-level error response (drives soft-fail routing). */
 export function scriptError(message: string): FauxResponseStep {
   return fauxAssistantMessage([], { stopReason: "error", errorMessage: message });
@@ -384,8 +463,13 @@ export interface RunFauxOptions {
    * (typically `scriptFinish(...)`). Selection is by content/model id — never
    * by queue order — so it is robust under parallel scheduling.
    */
-  responder: (taskText: string, model: any) => FauxResponseStep;
+  responder: (taskText: string, model: any, context?: any) => FauxResponseStep;
   cwd?: string;
+  /**
+   * Scripted parent session. Set → the run is parent-attached and every
+   * question goes to this responder; unset → the run is detached.
+   */
+  parent?: FauxParent;
   /** Upper bound on faux turns to queue (covers retries). Default 24. */
   maxTurns?: number;
   signal?: AbortSignal;
@@ -393,8 +477,6 @@ export interface RunFauxOptions {
   flowInput?: Record<string, unknown>;
   /** Override the flow task string (default "flow task"). */
   task?: string;
-  /** Decide forks autonomously (spawns the decision agent). */
-  isAutonomous?: () => boolean;
   /** `flows.modelFallback` for the run (default session). */
   modelFallback?: "session" | "error";
   /** `flows.decisionAgent` for the run. */
@@ -411,10 +493,14 @@ export interface RunFauxOptions {
   entryOverrides?: FlowRunOptions["entryOverrides"];
   /** Observe `flow:decision` payloads. */
   onDecision?: FlowRunOptions["onDecision"];
+  /** Observe applied run-context writes. */
+  onContextWrite?: FlowRunOptions["onContextWrite"];
+  /** `flows.contextValueMaxBytes` for the run (default 65536). */
+  contextValueMaxBytes?: number;
+  /** `flows.questionContextMaxBytes` for the run (default 8192). */
+  questionContextMaxBytes?: number;
   /** Observe agent completion. */
   onAgentComplete?: FlowRunOptions["onAgentComplete"];
-  /** Answer interactive prompts (default: first option). */
-  askUser?: FlowRunOptions["askUser"];
 }
 
 /**
@@ -423,13 +509,14 @@ export interface RunFauxOptions {
  * response by inspecting the dispatched task, so concurrent steps stay
  * deterministic without relying on queue ordering.
  */
-export async function runFaux(options: RunFauxOptions): Promise<FlowResult> {
+export async function runFaux(options: RunFauxOptions): Promise<FauxRunResult> {
   const { faux, runtime } = await registerFauxOnRuntime({ api: "faux", provider: "faux", models: [{ id: "faux-1" }] });
 
   // Queue N copies of a content-routing factory. Each stream call shifts one;
   // every copy delegates to the user responder, so order is irrelevant.
   const factory = (context: any, _opts: any, _state: any, model: any): any =>
-    options.responder(lastUserText(context), model);
+    options.responder(lastUserText(context), model, context);
+  const fauxParent = attachFauxParent(options.parent, options.flow.name);
   faux.setResponses(Array.from({ length: options.maxTurns ?? 24 }, () => factory));
 
   const registry = makeFauxRegistry(faux);
@@ -454,22 +541,26 @@ export async function runFaux(options: RunFauxOptions): Promise<FlowResult> {
     modelRuntime: runtime,
     pi,
     getAgent: (name: string) => agentMap.get(name),
-    askUser: options.askUser ?? (async () => ({ answer: "" })),
+    askUser: async () => ({ answer: "" }), // forks never call it (they ask `parent` or use their fallback)
     signal: options.signal,
-    isAutonomous: options.isAutonomous,
     decider: options.decider,
     entryOverrides: options.entryOverrides,
     onDecision: options.onDecision,
+    onContextWrite: options.onContextWrite,
+    contextValueMaxBytes: options.contextValueMaxBytes,
+    questionContextMaxBytes: options.questionContextMaxBytes,
     onAgentComplete: options.onAgentComplete,
     modelFallback: options.modelFallback,
     decisionAgent: options.decisionAgent,
     onAgentStarted: options.onAgentStarted,
     parentModel: options.withoutParentModel ? undefined : { model: faux.getModel("faux-1") as any },
+    ...fauxParent.options,
   };
 
   try {
-    return await runFlow(runOptions);
+    return fauxResult(await runFlow(runOptions), fauxParent);
   } finally {
+    fauxParent.close();
     faux.unregister();
   }
 }
@@ -481,8 +572,6 @@ export interface RunFauxFlowOptions extends RunFauxOptions {
    * source must `export default async function handler(input, ctx)`.
    */
   codeHandlers?: Record<string, string>;
-  /** Answers for interactive `fork` steps, keyed by fork step id → chosen option. */
-  forkAnswers?: Record<string, string>;
   /** Observe step lifecycle (e.g. to tally loop re-entries). */
   onAgentStarted?: FlowRunOptions["onAgentStarted"];
   onAgentComplete?: FlowRunOptions["onAgentComplete"];
@@ -490,11 +579,11 @@ export interface RunFauxFlowOptions extends RunFauxOptions {
 
 /**
  * Full-integration variant of {@link runFaux}: materializes code-node handlers
- * to temp files, answers fork prompts, and surfaces lifecycle callbacks — so a
+ * to temp files, attaches the scripted `parent`, and surfaces lifecycle callbacks — so a
  * single large flow can exercise agents, code/code-decision nodes, forks,
  * agent-decision loops, and on_error routing against one scripted faux model.
  */
-export async function runFauxFlow(options: RunFauxFlowOptions): Promise<FlowResult> {
+export async function runFauxFlow(options: RunFauxFlowOptions): Promise<FauxRunResult> {
   // Materialize code handlers into a temp dir and point each step's target at it.
   const handlerDir = mkdtempSync(join(tmpdir(), "faux-handlers-"));
   if (options.codeHandlers) {
@@ -509,7 +598,8 @@ export async function runFauxFlow(options: RunFauxFlowOptions): Promise<FlowResu
   }
 
   const { faux, runtime } = await registerFauxOnRuntime({ api: "faux", provider: "faux", models: [{ id: "faux-1" }] });
-  const factory = (context: any, _o: any, _s: any, model: any): any => options.responder(lastUserText(context), model);
+  const factory = (context: any, _o: any, _s: any, model: any): any => options.responder(lastUserText(context), model, context);
+  const fauxParent = attachFauxParent(options.parent, options.flow.name);
   faux.setResponses(Array.from({ length: options.maxTurns ?? 48 }, () => factory));
 
   const registry = makeFauxRegistry(faux);
@@ -528,22 +618,25 @@ export async function runFauxFlow(options: RunFauxFlowOptions): Promise<FlowResu
     decider: options.decider,
     entryOverrides: options.entryOverrides,
     onDecision: options.onDecision,
-    isAutonomous: options.isAutonomous,
-    askUser: options.askUser ?? (async (_q, _t, opts) => {
-      // Fork answer resolution: the engine passes the fork's option list; we
-      // return the configured answer (or the first option as a safe default).
-      const answer = options.forkAnswers && Object.values(options.forkAnswers)[0];
-      return { answer: answer ?? (opts?.[0] ?? "") };
-    }),
+    onContextWrite: options.onContextWrite,
+    contextValueMaxBytes: options.contextValueMaxBytes,
+    questionContextMaxBytes: options.questionContextMaxBytes,
+    askUser: async () => ({ answer: "" }), // forks never call it (they ask `parent` or use their fallback)
     onAgentStarted: options.onAgentStarted,
     onAgentComplete: options.onAgentComplete,
     signal: options.signal,
     parentModel: { model: faux.getModel("faux-1") as any },
+    ...fauxParent.options,
   };
 
   try {
-    return await runFlow(runOptions);
+    return fauxResult(await runFlow(runOptions), fauxParent);
   } finally {
+    fauxParent.close();
     faux.unregister();
   }
+}
+
+function fauxResult(result: FlowResult, p: { questions: FauxQuestion[]; tells: FauxTell[] }): FauxRunResult {
+  return { ...result, questions: p.questions, tells: p.tells, context: result.context ?? {} };
 }

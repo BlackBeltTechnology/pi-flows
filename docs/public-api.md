@@ -12,7 +12,7 @@ import type {
   AgentConfig, FlowConfig, FlowResult, AgentResult,
   FlowStep, AgentStep, ForkStep,
   AgentDecisionStep, CodeStep, CodeDecisionStep,
-  CodeNodeContext, CodeNodeHandler,
+  CodeNodeContext, CodeNodeHandler, CodeAskSpec, CodeAskResult,
   TemplateContext, SubagentEvent, ArchitectMeta, CardConfig,
   FlowRunOptions, FlowContext, FlowIOAdapter, FlowObserver,
 } from "pi-flows/extensions/flow-engine/index.js";
@@ -98,8 +98,26 @@ interface FlowConfig {
   max_concurrent?: number;      // parallel agent cap (default: 4)
   task_required?:  boolean;
   task_prompt?:    string;
+  ask?:            boolean;      // default ask switch for agent / agent-decision / fork steps
+  context?:        ContextKeyDecl[];  // declared run-context keys, read as ${{context.KEY}}
   steps:           FlowStep[];
   source:          string;       // absolute file path
+}
+
+// One declared run-context key (see flows.md → Run Context)
+interface ContextKeyDecl {
+  name:         string;          // JavaScript identifier; not `changes` (reserved)
+  type:         "string" | "number" | "boolean" | "object" | "array";  // default "string"
+  description?: string;
+  default?:     unknown;         // must match `type`
+}
+
+// One entry of the built-in, read-only `changes` context key
+interface ChangeEntry {
+  step:  string;
+  item?: number;                 // fan-out instance index
+  path:  string;
+  patch: string;                 // unified patch, capped at flows.contextValueMaxBytes
 }
 ```
 
@@ -125,6 +143,8 @@ interface AgentStep {
   inputs?:     Record<string, string>;   // key → template expression
   blockedBy?:  string[];
   on_error?:   string;
+  ask?:        boolean;                  // ask switch (default: flow ask, else true)
+  writes_context?: string[];             // declared context keys this step may write
 }
 
 interface ForkStep {
@@ -137,8 +157,9 @@ interface ForkStep {
   multiSelect?: boolean;
   agent?:      string;
   task?:       string;
-  ask_timeout_s?: number;              // parent-attached runs: 1..86400, with ask_default
-  ask_default?:   string | string[];   // option taken on timeout (list only with multiSelect)
+  ask?:           boolean;             // ask switch (default: flow ask, else true); false → always the fallback
+  ask_timeout_s?: number;              // parent-attached runs: 1..86400, requires ask_default
+  ask_default?:   string | string[];   // first fallback: no ask or timeout (list only with multiSelect)
 }
 
 interface AgentDecisionStep {
@@ -149,6 +170,8 @@ interface AgentDecisionStep {
   branches: Record<string, string>;   // branch name → step ID
   max_iterations?: number;             // required when a branch loops backward
   multi?:    boolean;                  // choose zero or more branches
+  ask?:      boolean;                  // ask switch (default: flow ask, else false)
+  writes_context?: string[];           // declared context keys this step may write
   branchFanout?: Record<string, BranchFanout>;  // branch label → fan-out declaration
 }
 
@@ -161,6 +184,7 @@ interface CodeStep {
   blockedBy?:  string[];
   on_error?:   string;
   timeout?:    number;                    // soft deadline — milliseconds
+  writes_context?: string[];              // declared context keys this step may write
 }
 
 interface CodeDecisionStep {
@@ -174,6 +198,7 @@ interface CodeDecisionStep {
   max_iterations?: number;                // required when a branch loops backward
   timeout?:    number;                    // soft deadline — milliseconds
   multi?:      boolean;                   // choose zero or more branches
+  writes_context?: string[];              // declared context keys this step may write
   branchFanout?: Record<string, BranchFanout>;  // branch label → fan-out declaration
 }
 
@@ -270,6 +295,7 @@ interface FlowResult {
   status?:       "success" | "error" | "aborted" | "rejected";
   runId?:        string;    // engine-minted run identity
   reason?:       string;    // human-readable cause; set when status is "rejected"
+  context?:      Record<string, unknown>;  // final run context (declared keys + built-in `changes`)
 }
 ```
 
@@ -438,20 +464,21 @@ interface FlowRunOptions {
                          meta?: { stepId: string; item?: ItemRef }) => void;
   onLoopIteration?:    (stepId: string, iteration: number, maxIterations: number, loopTarget?: string) => void;
   onAutoDecision?:     (forkId: string, agentName: string, chosenBranch: string, targetStepId: string) => void;
+  onContextWrite?:     (stepId: string, key: string, value: unknown) => void;  // one per applied run-context write
   onNotify?:           (message: string) => void;
-  isAutonomous?:       () => boolean;
+  questionContextMaxBytes?: number;         // cap of a question's rendered context text (default 8192)
   signal?:             AbortSignal;
 }
 ```
 
-**`parent`** — set by `FlowManager` only for parent-attached runs. With it, fork steps, worker agents' `ask_parent` and their extension prompts (`ctx.ui.*`) ask through `parent.ask`, and `askUser` / `isAutonomous` are not consulted for forks. Without it (a plain `runFlow` call) the run is detached: forks call `askUser` (or the decider chain when `isAutonomous()`), agents get no `ask_parent`, and extension prompts resolve cancelled. `QuestionSpec` / `QuestionResult` are defined in `extensions/flow-engine/flow-mailbox.ts` (not re-exported from `index.js`):
+**`parent`** — set by `FlowManager` only for parent-attached runs. With it, steps whose effective `ask` is `true` ask through `parent.ask`: forks, the `ask_parent` tool of `agent` / `agent-decision` steps, and those agents' extension prompts (`ctx.ui.*`). Fork deciders never get `ask_parent`. Without it (a plain `runFlow` call) the run is detached and opens no questions: forks resolve through their fallback (`ask_default`, else the decider chain, else `on_error` or a hard failure naming the fork — see [flows.md → Fork fallback](flows.md#fork-fallback)), agents get no `ask_parent`, and extension prompts resolve cancelled. `askUser` is never consulted for forks. `QuestionSpec` / `QuestionResult` are defined in `extensions/flow-engine/flow-mailbox.ts` (not re-exported from `index.js`):
 
 ```typescript
 interface QuestionSpec {
   stepId:       string;
   agent:        string;
   item?:        ItemRef;                  // fan-out instance
-  kind:         "agent" | "extension" | "fork";
+  kind:         "agent" | "extension" | "fork" | "code";
   question:     string;
   options?:     string[];
   multiSelect?: boolean;
@@ -459,6 +486,19 @@ interface QuestionSpec {
   canDecide?:   boolean;                  // fork: delegation to its decider offered
   timeoutS?:    number;
   default?:     string | string[];
+  payload?:     Record<string, unknown>;  // the asker's own context; folded into `context`
+  context?:     QuestionContext;          // built by the engine when the question opens
+}
+
+// Defined in extensions/flow-engine/question-context.ts (not re-exported from index.js)
+interface QuestionContext {
+  flow:      string;
+  step:      string;
+  values:    Record<string, unknown>;     // declared run-context values when the question opened
+  changes:   Array<{ step: string; item?: number; path: string; added: number; removed: number }>;  // no patches
+  upstream:  Record<string, string>;      // completed step ordered before the asker → its summary
+  payload?:  Record<string, unknown>;     // ask_parent `context`, fork `ask_context:`
+  text:      string;                      // rendered block, capped at questionContextMaxBytes
 }
 
 type QuestionResult =
@@ -518,13 +558,14 @@ interface FlowObserver {
   onToolResult?(agentName: string, stepId: string, toolName: string, output: any, isError: boolean, item?: ItemRef): void;
   onLoopIteration?(stepId: string, iteration: number, maxIterations: number, loopTarget?: string): void;
   onAutoDecision?(forkId: string, agentName: string, chosenBranch: string, targetStepId: string): void;
+  onContextWrite?(stepId: string, key: string, value: unknown): void;  // one per applied run-context write
   onFlowComplete?(result: FlowResult): void;
   onQuestion?(question: OpenQuestion): void;                                   // parent-attached run opened a question
   onAnswer?(question: OpenQuestion, via: "reply" | "timeout" | "cancel"): void; // it closed
 }
 ```
 
-The only adapter is `HeadlessFlowIOAdapter(ui?)` (`flow-io-tui.ts`, not re-exported from `index.js`): forks take the first option, extension UI requests resolve cancelled, and `notify` forwards to `ui.notify` when a `ui` is given. Flows never open a human dialog; the former `TuiFlowIOAdapter` / `AskUserQueue` were removed.
+The only adapter is `HeadlessFlowIOAdapter(ui?)` (`flow-io-tui.ts`, not re-exported from `index.js`): `askUser` returns the first option (forks never call it — they resolve through their [fallback](flows.md#fork-fallback)), extension UI requests resolve cancelled, and `notify` forwards to `ui.notify` when a `ui` is given. Flows never open a human dialog; the former `TuiFlowIOAdapter` / `AskUserQueue` were removed.
 
 ---
 
@@ -722,8 +763,42 @@ interface CodeNodeContext {
   stepId:      string;
   /** The task string passed when the flow was invoked. */
   task:        string;
+  /** Run context. `get`: any declared key or `changes`, including this node's unapplied writes.
+   *  `set`: only the step's `writes_context` keys, value of the declared type; otherwise throws.
+   *  Writes are buffered and applied only when the node completes. */
+  context: {
+    get(key: string): unknown;
+    set(key: string, value: unknown): void;
+  };
+  /** The parent session. */
+  parent: {
+    /** Throws synchronously on invalid arguments; the promise never rejects. */
+    ask(spec: CodeAskSpec): Promise<CodeAskResult>;
+    /** One-way message; true when delivered (attached run), false when detached. */
+    tell(text: string): boolean;
+  };
 }
+
+/** A code node's question to the parent (same argument rules as `ask_parent`). */
+interface CodeAskSpec {
+  question:     string;                     // required, non-empty
+  options?:     string[];
+  multiSelect?: boolean;
+  allowCustom?: boolean;
+  timeoutS?:    number;                     // integer 1..86400; default flows.askTimeoutS
+  default?:     string;                     // needs timeoutS; an option unless allowCustom
+  context?:     Record<string, unknown>;    // payload of the question's context block
+  signal?:      AbortSignal;                // abort → question withdrawn, resolves "cancel"
+}
+
+type CodeAskResult =
+  | { via: "reply"; answer: string | string[]; notes?: string }
+  | { via: "timeout"; answer?: string | string[] }   // answer = default, if any
+  | { via: "cancel" }                                // signal, node abort/timeout, run end
+  | { via: "no-parent" };                            // detached run: at once, no question
 ```
+
+`CodeNodeContext`, `CodeAskSpec` and `CodeAskResult` are exported from the package entrypoint. The question's kind is `"code"`; code nodes have no `ask` switch. See [flows.md → Run context and the parent in code nodes](flows.md#run-context-and-the-parent-in-code-nodes).
 
 ```typescript
 import type { CodeNodeContext } from "@blackbelt-technology/pi-flows";
@@ -731,6 +806,8 @@ import type { CodeNodeContext } from "@blackbelt-technology/pi-flows";
 export default async function (input: { invoice: string }, ctx: CodeNodeContext) {
   ctx.logger("validating...");
   if (ctx.signal.aborted) throw new Error("cancelled");
+  const r = await ctx.parent.ask({ question: "Post to NAV?", options: ["yes", "no"], timeoutS: 300, default: "no" });
+  ctx.context.set("posted", r.via === "reply" && r.answer === "yes");  // writes_context: [posted]
   ctx.setSummary("Validation complete");
   return { valid: "true" };
 }
@@ -842,7 +919,6 @@ interface FlowManagerConfig {
   getExtraAgentExtensions: () => any[];
   getExtensionTools:      () => any[];
   getSkill:               (name: string) => Skill | undefined;
-  isAutonomous:           () => boolean;
 }
 ```
 

@@ -5,6 +5,62 @@ All notable changes to pi-flows will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Run context** (`flow-context-and-parent-asks`). A flow declares `context:` keys (`name`, `type`, `description`, `default`); steps list the keys they write in `writes_context`. Agents write with `finish({ context: { … } })`, code nodes with `ctx.context.set(key, value)`; writes apply when the step completes (later write wins; `flow:context` event per write). Later steps read `${{context.KEY}}` (current value, else default) or `ctx.context.get(key)`; a whole-value code input keeps its type. Validated statically. `FlowResult.context` carries the final values.
+- **Built-in `changes`.** The engine records every file an agent changes through `edit` / `write` as `{ step, item?, path, patch }` in the read-only `changes` key (shell changes are not recorded). Values and patches are capped by `flows.contextValueMaxBytes` (default 65536).
+- **Ask switch.** `ask: true | false` on `agent`, `agent-decision` and `fork` steps, with a flow-level `ask:` default (`agent`/`fork` default `true`, `agent-decision` `false`). Off → the agent gets no `ask_parent` tool and its extension prompts resolve cancelled; a fork resolves through its fallback. An `agent-decision` step with `ask: true` lets its decision agent ask the parent. Fork deciders never ask. Every agent's system prompt states whether it can ask.
+- **Questions carry context.** Every parent question has a `context` block — run-context values, changed files (`+n -m`, no patches), summaries of completed upstream steps and the asker's payload (`ask_parent`'s new `context` argument, fork `ask_context:`, a code node's ask) — shown fenced as data in `flow:mail` / `flow_control`, capped by `flows.questionContextMaxBytes` (default 8192), and carried by `flow:question`.
+- **Code nodes ask the parent.** `ctx.parent.ask(spec)` returns a promise that never rejects: `{ via: "reply" | "timeout" | "cancel" | "no-parent" }` (detached runs resolve `no-parent` at once); `ctx.parent.tell(text)` sends a one-way note in the batched `flow:mail`. Types `CodeAskSpec` / `CodeAskResult` are exported. Generated `<id>.ts.default` scaffolds type `ctx.context` from the flow's declared keys and show an ask example.
+- **`parent: required`.** A flow that needs a parent declines a detached start before any step runs (rejection `flow:complete` for `flow:run`; an error for print-mode slash commands; `runFlow` throws).
+- **Default question timeout.** A question without its own timeout closes after `flows.askTimeoutS` (default 3600; `0` disables).
+- **Test kit: scripted parent.** `runFaux` / `runFauxFlow` accept `parent` (reply, `{ decide: true }`, `"timeout"`, `"cancel"`); runs return `FauxRunResult` with `questions` (incl. context block and how each closed), `tells` and `context`. New `scriptAskParent`. The responder receives the provider context as a third argument. New options `onContextWrite`, `contextValueMaxBytes`, `questionContextMaxBytes`.
+- **manage-flows skill** teaches run context, the ask switch, `ask_context`, code asks and the fork fallback, and requires a faux `flow.test.ts` next to every created or changed flow.
+
+### Changed
+
+- **Breaking — AUTO mode removed.** No `alt+a` toggle, no AUTO footer badge, no `flow:toggle-autonomous` / `flow:autonomous-mode-changed`, no `isAutonomous` on `FlowManagerConfig` / `FlowRunOptions`, no `autonomousMode` in `providers.json` (a stale key is ignored). `flow:flow-started` no longer carries `autonomousMode`. The pi-agent-dashboard AUTO control stops working until its companion change ships.
+- **Breaking — fork fallback.** A fork that gets no answer (detached run, `ask: false`, or a timeout) takes `ask_default`, else its decider chain, else fails (`on_error`, or a hard fail naming the fork). It never takes its first option silently. `ask_default` may now be declared without `ask_timeout_s`. `ask: false` on a fork with no `ask_default`, decider or `on_error` is a validation error. `flows.decisionAgent` alone does not make a fork decidable — set `flows.decider` (e.g. `["agent"]`) or give the fork an `agent:`.
+- **Breaking — questions time out by default** after `flows.askTimeoutS` (3600 s): an agent then gets the built-in "decide yourself" text, a fork uses its fallback. Set `flows.askTimeoutS: 0` for the old wait-forever behaviour.
+- **Breaking — test kit.** `isAutonomous`, `askUser` and `forkAnswers` are removed from `runFaux` / `runFauxFlow`; script fork answers with `parent`.
+
+### Migration
+
+A fork that may run detached (host automation, print mode, `runFlow`) needs a fallback:
+
+```yaml
+# before — detached runs silently took "staging"
+- id: target
+  type: fork
+  question: Where to deploy?
+  options: [staging, production]
+  branches: { staging: deploy-staging, production: deploy-prod }
+
+# after — say what happens when nobody answers
+- id: target
+  type: fork
+  question: Where to deploy?
+  options: [staging, production]
+  ask_default: staging          # or: agent: flow-decision / decider: [...] / on_error: <step>
+  branches: { staging: deploy-staging, production: deploy-prod }
+```
+
+An agent that must never block on the parent: add `ask: false` to its step (or `ask: false` at flow level).
+
+Tests that answered forks or relied on autonomous decisions:
+
+```ts
+// before
+await runFauxFlow({ flow, agents, responder, forkAnswers: { target: "production" } });
+await runFaux({ flow, agents, responder, isAutonomous: () => true });
+
+// after
+await runFauxFlow({ flow, agents, responder, parent: (q) => (q.stepId === "target" ? { answer: "production" } : undefined) });
+await runFaux({ flow, agents, responder }); // detached: forks use ask_default → decider → error
+```
+
 ## [v0.11.0] - 2026-11-27
 
 ### Added

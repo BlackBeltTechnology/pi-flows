@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change add-code-node. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: Code step type and handler entry point
 The system SHALL support a `code` step type whose work is performed by a target TypeScript module's **default export** — an `async` function invoked as `(input, ctx)`. The engine SHALL load the module via in-process dynamic import (pi's jiti module graph) and await its default export.
 
@@ -26,7 +28,7 @@ The handler's first argument SHALL be an object containing every input declared 
 - **THEN** the handler still receives that key, with value `""`
 
 ### Requirement: Code node execution context
-The handler's second argument SHALL be a `CodeNodeContext` object containing `signal` (AbortSignal), `cwd` (the project root that contains `.pi`), `logger` (a function streaming a message to the step's card), `setSummary` (a function setting the step summary), `flowName`, `stepId`, and `task` (the flow's overall task text). `CodeNodeContext` SHALL be exported from the package entrypoint.
+The handler's second argument SHALL be a `CodeNodeContext` object containing `signal` (AbortSignal), `cwd` (the project root that contains `.pi`), `logger` (a function streaming a message to the step's card), `setSummary` (a function setting the step summary), `flowName`, `stepId`, `task` (the flow's overall task text), `context` (run-context `get` / `set`, see the `run-context` capability) and `parent` (`ask` / `tell`, see the `flow-parent-questions` capability). `parent` SHALL work the same for `code` and `code-decision` steps: the handler asks exactly when it calls `parent.ask`, and no flow `ask` default applies to it. `CodeNodeContext` and the `parent.ask` result type SHALL be exported from the package entrypoint.
 
 #### Scenario: Context carries identity, cwd, and helpers
 - **WHEN** a handler runs
@@ -35,6 +37,18 @@ The handler's second argument SHALL be a `CodeNodeContext` object containing `si
 #### Scenario: Logger output reaches the step card
 - **WHEN** a handler calls `ctx.logger("checking record")`
 - **THEN** that text is emitted on the same streaming channel used for agent assistant text, tagged to the node's step
+
+#### Scenario: Context and parent are always present
+- **WHEN** a handler runs in a detached run
+- **THEN** `ctx.context.get` and `ctx.parent.ask` SHALL be callable, and `ctx.parent.ask` SHALL resolve `{ via: "no-parent" }`
+
+#### Scenario: Code-decision handler asks
+- **WHEN** a `code-decision` handler calls `ctx.parent.ask` in a parent-attached run
+- **THEN** a question SHALL open
+
+#### Scenario: Flow default does not silence code
+- **WHEN** a flow declares `ask: false` and a code handler calls `ctx.parent.ask` in a parent-attached run
+- **THEN** a question SHALL open
 
 ### Requirement: Code node failure routing
 Code-node failures SHALL follow the `node-failure-model` capability. A plain `throw`, a contract violation, a coercion error, a missing handler, or a timeout SHALL be a SOFT failure: it routes to `on_error` when set, and hard-fails the flow when `on_error` is unset. The package SHALL export a `FlowHardError` class; `throw new FlowHardError(msg)` SHALL be an unconditional HARD failure that stops the flow regardless of `on_error`. The engine SHALL NOT add any retry layer for code handlers.
@@ -186,3 +200,9 @@ The system SHALL emit the same step lifecycle callbacks for code nodes as for ag
 - **WHEN** a code node starts, logs, and completes
 - **THEN** the start, assistant-text, and completion callbacks fire for that step id with a `kind: "code"` discriminator
 
+### Requirement: Code handler scaffolds show the context and parent API
+The generated `<id>.ts.default` template of a code node SHALL type `ctx.context.get` / `set` with the flow's declared context keys and their types. It SHALL include a commented example of `await ctx.parent.ask(...)` that handles every `via` result.
+
+#### Scenario: Typed context keys in the scaffold
+- **WHEN** a flow declares `context: [{ name: risk, type: number }]` and a code node lists `writes_context: [risk]`
+- **THEN** the node's generated template SHALL type `ctx.context.set("risk", …)` as taking a number

@@ -11,9 +11,12 @@
  * - Routes FlowHardError as hard failure; everything else as soft failure
  */
 
-import type { CodeStep, CodeDecisionStep, AgentResult, CodeNodeContext, FailureInfo, NodeKind, StepResultValue, AgentStartedExtra } from "./types.js";
+import type { CodeStep, CodeDecisionStep, AgentResult, CodeAskResult, CodeAskSpec, CodeNodeContext, ContextKeyDecl, FailureInfo, NodeKind, StepResultValue, AgentStartedExtra } from "./types.js";
+import type { QuestionResult, QuestionSpec } from "./flow-mailbox.js";
 import { classifyThrownError } from "./failure.js";
 import { resolveCodeInput } from "./execution.js";
+import { matchesContextType } from "./flow-parser-yaml.js";
+import { askParentArgsProblem } from "./tools/ask-parent.js";
 import { existsSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 
@@ -26,15 +29,55 @@ export interface CodeNodeFlowCtx {
   results: Record<string, StepResultValue>;
   loopCounters: Record<string, number>;
   loopMaxIterations: Record<string, number>;
+  /** Run context (change: flow-context-and-parent-asks). */
+  runContext?: Record<string, unknown>;
 }
 
 /** The parts of FlowRunOptions the executor needs. */
 export interface CodeNodeExecOptions {
   cwd: string;
   signal?: AbortSignal;
+  /** Declared run-context keys (change: flow-context-and-parent-asks). */
+  flow?: { context?: ContextKeyDecl[] };
+  /** Parent-attached run: the code node's ask / tell go here. */
+  parent?: {
+    ask: (spec: QuestionSpec, signal?: AbortSignal) => Promise<QuestionResult>;
+    tell?: (stepId: string, text: string) => boolean;
+  };
   onAgentStarted?: (agentName: string, stepId: string, resolvedModel?: string, extra?: AgentStartedExtra) => void;
   onAgentComplete?: (agentName: string, stepId: string, result: AgentResult, extra?: { nodeKind?: NodeKind; target?: string }) => void;
   onAssistantText?: (agentName: string, stepId: string, text: string) => void;
+}
+
+// ---- ctx.parent.ask (change: flow-context-and-parent-asks) -------------------
+
+/**
+ * A code node's question: validates synchronously (throws), resolves
+ * `no-parent` at once in a detached run, and never rejects otherwise.
+ */
+function codeAsk(spec: CodeAskSpec, stepId: string, options: CodeNodeExecOptions, nodeSignal: AbortSignal): Promise<CodeAskResult> {
+  const problem = askParentArgsProblem({
+    question: spec?.question, options: spec?.options, allowCustom: spec?.allowCustom, timeout_s: spec?.timeoutS, default: spec?.default,
+  });
+  if (problem) throw new Error(`ctx.parent.ask: ${problem}`);
+  if (!options.parent) return Promise.resolve({ via: "no-parent" });
+  const signal = spec.signal ? AbortSignal.any([nodeSignal, spec.signal]) : nodeSignal;
+  return options.parent.ask({
+    stepId,
+    agent: stepId,
+    kind: "code",
+    question: spec.question.trim(),
+    ...(spec.options ? { options: spec.options } : {}),
+    ...(spec.multiSelect ? { multiSelect: true } : {}),
+    ...(spec.allowCustom ? { allowCustom: true } : {}),
+    ...(spec.timeoutS ? { timeoutS: spec.timeoutS } : {}),
+    ...(spec.default !== undefined ? { default: spec.default } : {}),
+    ...(spec.context && typeof spec.context === "object" ? { payload: spec.context } : {}),
+  }, signal).then((r): CodeAskResult => {
+    if (r.via === "reply") return { via: "reply", answer: r.answer, ...(r.notes !== undefined ? { notes: r.notes } : {}) };
+    if (r.via === "timeout") return { via: "timeout", ...(r.answer !== undefined ? { answer: r.answer } : {}) };
+    return { via: "cancel" };
+  }, (): CodeAskResult => ({ via: "cancel" }));
 }
 
 // ---- Main executor ---------------------------------------------------------
@@ -98,7 +141,7 @@ export async function executeCodeStep(
     inputs: {} as Record<string, string>,
     results: ctx.results,
     loopCounters: ctx.loopCounters,
-    loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput,
+    loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput, context: ctx.runContext,
   };
   const input: Record<string, unknown> = {};
   if (step.inputs) {
@@ -122,6 +165,12 @@ export async function executeCodeStep(
     }
   }
 
+  // Run-context writes are buffered and applied only if the node completes.
+  const contextWrites: Record<string, unknown> = {};
+  const writable = new Map((options.flow?.context ?? [])
+    .filter((k) => (step.writes_context ?? []).includes(k.name))
+    .map((k) => [k.name, k] as const));
+
   const codeCtx: CodeNodeContext = {
     signal: nodeController.signal,
     cwd: options.cwd,
@@ -130,6 +179,23 @@ export async function executeCodeStep(
     flowName,
     stepId: step.id,
     task: ctx.task,
+    context: {
+      get: (key) => (key in contextWrites ? contextWrites[key] : ctx.runContext?.[key]),
+      set: (key, value) => {
+        const decl = writable.get(key);
+        if (!decl) {
+          throw new Error(key === "changes"
+            ? `ctx.context.set: "changes" is read-only (the engine records file changes there)`
+            : `ctx.context.set: step "${step.id}" may not write "${key}" — add it to writes_context (and the flow's context:)`);
+        }
+        if (!matchesContextType(value, decl.type)) throw new Error(`ctx.context.set: "${key}" must be a ${decl.type}`);
+        contextWrites[key] = value;
+      },
+    },
+    parent: {
+      ask: (spec) => codeAsk(spec, step.id, options, nodeController.signal),
+      tell: (text) => options.parent?.tell?.(step.id, String(text)) ?? false,
+    },
   };
 
   // ── Import handler module ─────────────────────────────────────────────────
@@ -295,6 +361,7 @@ export async function executeCodeStep(
     duration: 0,
     tokens: { input: 0, output: 0 },
     typedOutputs,
+    ...(Object.keys(contextWrites).length ? { contextWrites } : {}),
     outcome: "success",
     // code-decision surfaces its chosen branch to the router the same way an
     // agent-decision does (via finishParams.branch); data outputs stay separate.

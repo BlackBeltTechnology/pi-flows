@@ -307,7 +307,7 @@ flowchart LR
   FM --> MB["FlowMailbox<br/>parent-attached runs"]
 ```
 
-The adapter is always a `HeadlessFlowIOAdapter`: flows never open a human dialog. It serves detached runs only — forks take the first option, extension prompts resolve cancelled. On `session_start` (if `ctx.hasUI`) it is replaced by one carrying `ctx.ui` for engine notices, and a `TuiFlowObserver` is added.
+The adapter is always a `HeadlessFlowIOAdapter`: flows never open a human dialog. It serves detached runs only, where it never decides a fork: detached forks resolve through their [fallback](flows.md#fork-fallback) (`ask_default`, else the decider chain, else `on_error` or a hard failure naming the fork), and extension prompts resolve cancelled. On `session_start` (if `ctx.hasUI`) it is replaced by one carrying `ctx.ui` for engine notices, and a `TuiFlowObserver` is added.
 
 ### Parent-attached runs and the mailbox
 
@@ -326,8 +326,9 @@ flowchart LR
   FC[flow_control reply] --> MB -- resolve --> P
 ```
 
-- **Askers.** `ask_parent` is a per-spawn tool added to worker `agent` steps and fan-out instances (the guard always allows it). Extension prompts from those agents reach the mailbox through the subagent UI bridge, which carries the step, item, signal and timeout. Forks ask with `canDecide` when they have a decider. Decision agents and deciders never ask.
+- **Askers.** Only steps whose effective [ask switch](flows.md#the-ask-switch) is `true` ask. `ask_parent` is a per-spawn tool added to such `agent` and `agent-decision` steps, including fan-out instances (the guard always allows it). Extension prompts from those agents reach the mailbox through the subagent UI bridge, which carries the step, item, signal and timeout; with `ask: false` they resolve cancelled. Forks ask with `canDecide` when they have a decider. Fork deciders never ask.
 - **Parking.** Each question parks its asker independently; several may be open at once. Ids are `q-` + 12 hex chars of a UUID. A parked agent keeps its place in its wave.
+- **Default timeout.** A question without its own timeout closes after `flows.askTimeoutS` seconds (default 3600; `0` = none), read once when the run starts. Then `ask_parent` returns its no-answer text, a fork uses its fallback, and an extension prompt resolves cancelled. See [Question timeout](flows.md#question-timeout).
 - **Closing.** The run's questions close (`via: "cancel"`) when the run promise settles — before observers see `flow:complete` — and on `abort()`. The halt signal and step-abort signals close them earlier. A closed fork question ends the fork cancelled without an unhandled rejection.
 - **Push / wait.** Unseen questions and the run outcome are pushed in one batched visible message unless a `flow_control wait` is blocked, which is woken instead. Empty batches send nothing. `wait` marks what it returns, so returned questions never end a later wait.
 

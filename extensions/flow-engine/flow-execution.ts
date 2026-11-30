@@ -1,4 +1,4 @@
-import type { DeciderSpec, DecisionEvent, AgentStartedExtra, FlowConfig, FlowStep, AgentStep, ForkStep, AgentDecisionStep, TemplateContext, AgentResult, FlowResult, CodeStep, CodeDecisionStep, NodeKind, StepResultValue, ItemRef } from "./types.js";
+import type { ChangeEntry, ContextKeyDecl, DeciderSpec, DecisionEvent, AgentStartedExtra, FlowConfig, FlowStep, AgentStep, ForkStep, AgentDecisionStep, TemplateContext, AgentResult, FlowResult, CodeStep, CodeDecisionStep, NodeKind, StepResultValue, ItemRef } from "./types.js";
 import { executeCodeStep } from "./execute-code-step.js";
 import type { ExtensionAPI, Skill } from "@earendil-works/pi-coding-agent";
 import { expandTemplateVariables, spawnAgent, loadContextFiles } from "./execution.js";
@@ -10,6 +10,9 @@ import { parseResult, hasArtifactElement } from "./result-parser.js";
 import { raceWithAbort } from "./abort-utils.js";
 import type { QuestionResult, QuestionSpec } from "./flow-mailbox.js";
 import { makeAskParentTool } from "./tools/ask-parent.js";
+import { DEFAULT_CONTEXT_VALUE_MAX_BYTES } from "./flows-settings.js";
+import { buildQuestionContext, DEFAULT_QUESTION_CONTEXT_MAX_BYTES } from "./question-context.js";
+import { computeOrderedBefore } from "./tools/flow-validate.js";
 import { reservedOutputProblems } from "./reserved-outputs.js";
 import { decide, describeAttempts, resolveDecider } from "./decider/chain.js";
 import { buildQuestion, decisionAgentContext } from "./decider/question.js";
@@ -65,6 +68,12 @@ export interface FlowContext {
   requestHalt?: () => void;
   /** Internal: steps that are fan-out branch targets (their skipped result carries `items: []`). */
   fanoutTargets?: Set<string>;
+  /** Run context: declared keys (defaults first) plus `changes` (change: flow-context-and-parent-asks). */
+  runContext: Record<string, unknown>;
+  /** Internal (set by runFlow): announce one applied context write. */
+  onContextWrite?: (stepId: string, key: string, value: unknown) => void;
+  /** Internal (set by runFlow): cap of one stored context value / patch, in bytes. */
+  contextValueMaxBytes?: number;
 }
 
 export interface FlowRunOptions {
@@ -107,7 +116,18 @@ export interface FlowRunOptions {
    * handle (fork steps, worker agents' `ask_parent`, extension prompts).
    * Absent → detached (headless). See change: add-flow-parent-mailbox.
    */
-  parent?: { runId: string; ask: (spec: QuestionSpec, signal?: AbortSignal) => Promise<QuestionResult> };
+  parent?: {
+    runId: string;
+    ask: (spec: QuestionSpec, signal?: AbortSignal) => Promise<QuestionResult>;
+    /** One-way message to the parent (code nodes' `ctx.parent.tell`). */
+    tell?: (stepId: string, text: string) => boolean;
+  };
+  /** One applied run-context write (change: flow-context-and-parent-asks). */
+  onContextWrite?: (stepId: string, key: string, value: unknown) => void;
+  /** `flows.contextValueMaxBytes`: cap of one stored context value / patch (default 65536). */
+  contextValueMaxBytes?: number;
+  /** `flows.questionContextMaxBytes`: cap of a question's rendered context block (default 8192). */
+  questionContextMaxBytes?: number;
   onAgentStarted?: (agentName: string, stepId: string, resolvedModel?: string, extra?: AgentStartedExtra) => void;
   onAgentComplete?: (agentName: string, stepId: string, result: AgentResult, extra?: { nodeKind?: NodeKind; target?: string; itemIndex?: number; itemCount?: number }) => void;
   // `item` is set for a fan-out instance (change: multi-route-decisions).
@@ -117,7 +137,6 @@ export interface FlowRunOptions {
   onThinkingText?: (agentName: string, stepId: string, text: string, item?: ItemRef) => void;
   onExtensionUIRequest?: (agentName: string, request: any, respond: (response: any) => void, meta?: { stepId: string; item?: ItemRef }) => void;
   onLoopIteration?: (stepId: string, iteration: number, maxIterations: number, loopTarget?: string) => void;
-  isAutonomous?: () => boolean;
   onAutoDecision?: (forkId: string, agentName: string, chosenBranch: string, targetStepId: string, detail?: { confidence?: number }) => void;
   onNotify?: (message: string) => void;
   signal?: AbortSignal;
@@ -139,9 +158,20 @@ type Segment =
 
 // ---- Public API ------------------------------------------------------------
 
+/** Why a detached start of this flow is declined, or null (change: flow-context-and-parent-asks). */
+export function parentRequiredError(flow: FlowConfig, attached: boolean): string | null {
+  return flow.parent === "required" && !attached
+    ? `Flow "${flow.name}" needs a parent: start it with flow_run, flow:run with notifyParent: true, or its slash command in a session with a UI.`
+    : null;
+}
+
 export async function runFlow(options: FlowRunOptions): Promise<FlowResult> {
   const { flow, task, cwd } = options;
   const startTime = Date.now();
+
+  const parentError = parentRequiredError(flow, !!options.parent);
+  if (parentError) throw new Error(parentError);
+  const rawParent = options.parent;
 
   // Validate structured flow inputs against the declared schema (G6). A missing
   // required input or a type mismatch fails the run start with a diagnostic.
@@ -189,7 +219,30 @@ export async function runFlow(options: FlowRunOptions): Promise<FlowResult> {
     pendingForkContext: new Map(),
     hardFail: null,
     fanoutTargets: fanoutTargetsOf(flow.steps),
+    runContext: initialRunContext(flow),
+    onContextWrite: options.onContextWrite,
+    contextValueMaxBytes: options.contextValueMaxBytes,
   };
+
+  // Every question carries the context block, built when it opens (change: flow-context-and-parent-asks).
+  if (rawParent) {
+    const orderedBefore = computeOrderedBefore(flow);
+    const maxBytes = options.questionContextMaxBytes ?? DEFAULT_QUESTION_CONTEXT_MAX_BYTES;
+    options = {
+      ...options,
+      parent: {
+        runId: rawParent.runId,
+        ...(rawParent.tell ? { tell: rawParent.tell } : {}),
+        ask: ({ payload, ...spec }, signal) => rawParent.ask({
+          ...spec,
+          context: buildQuestionContext({
+            flowName: flow.name, stepId: spec.stepId, runContext: ctx.runContext, results: ctx.results,
+            upstreamIds: orderedBefore.get(spec.stepId) ?? [], payload, maxBytes,
+          }),
+        }, signal),
+      },
+    };
+  }
 
   // Hard-fail halt reuses the user-abort path (abort-utils) with a DISTINCT
   // terminal status (`error` vs user abort's `aborted`). A node hard-fail
@@ -358,6 +411,7 @@ export async function runFlow(options: FlowRunOptions): Promise<FlowResult> {
       flowName: flow.name,
       stepCount: Object.keys(ctx.results).length,
       totalDuration: Date.now() - startTime,
+    context: ctx.runContext,
       status: "error",
     };
   }
@@ -382,6 +436,7 @@ export async function runFlow(options: FlowRunOptions): Promise<FlowResult> {
       flowName: flow.name,
       stepCount: Object.keys(ctx.results).length,
       totalDuration: Date.now() - startTime,
+    context: ctx.runContext,
       status: "aborted",
     };
   }
@@ -410,6 +465,7 @@ export async function runFlow(options: FlowRunOptions): Promise<FlowResult> {
     flowName: flow.name,
     stepCount: Object.keys(ctx.results).length,
     totalDuration: Date.now() - startTime,
+    context: ctx.runContext,
     status: "success",
   };
 }
@@ -882,7 +938,7 @@ async function executeAgentStep(
       inputs: {},
       results: ctx.results,
       loopCounters: ctx.loopCounters,
-      loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput,
+      loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput, context: ctx.runContext,
       ...(item ? { item: { value: item.value, index: item.index } } : {}),
     };
     for (const [name, expr] of Object.entries(step.inputs)) {
@@ -895,7 +951,7 @@ async function executeAgentStep(
     inputs: resolvedInputs,
     results: ctx.results,
     loopCounters: ctx.loopCounters,
-    loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput,
+    loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput, context: ctx.runContext,
     ...(item ? { item: { value: item.value, index: item.index } } : {}),
   };
 
@@ -949,19 +1005,12 @@ async function executeAgentStep(
     mainSessionManager: options.mainSessionManager,
     extraAgentExtensions: options.extraAgentExtensions,
     extraCustomTools: filterExtensionTools(options.extraCustomTools, agentConfig.tools),
-    // Parent-attached worker agents ask the parent (change: add-flow-parent-mailbox).
-    ...(options.parent
-      ? { askParentTool: makeAskParentTool(options.parent.ask, { stepId: step.id, agent: step.agent, ...(ref ? { item: ref } : {}) }) }
-      : {}),
     onToolCall: (name, input) => options.onToolCall?.(step.agent, step.id, name, input, ref),
     onToolResult: (name, output, err) => options.onToolResult?.(step.agent, step.id, name, output, err, ref),
     onAssistantText: (text) => options.onAssistantText?.(step.agent, step.id, text, ref),
     onThinkingText: (text) => options.onThinkingText?.(step.agent, step.id, text, ref),
-    onExtensionUIRequest: options.parent
-      ? (request, respond) => askParentForExtensionPrompt(options, request, respond, { stepId: step.id, agent: step.agent, ...(ref ? { item: ref } : {}) })
-      : options.onExtensionUIRequest
-        ? (request, respond) => options.onExtensionUIRequest!(step.agent, request, respond, { stepId: step.id, ...(ref ? { item: ref } : {}) })
-        : undefined,
+    ...askWiring(step, options, { stepId: step.id, agent: step.agent, ...(ref ? { item: ref } : {}) }),
+    contextKeys: contextKeysFor(step, options.flow),
     signal: options.signal,
     ...pre.spawn,
   });
@@ -1050,6 +1099,8 @@ async function runFanoutInstances(
     ...(outcome !== "success" ? { failureInfo: hard?.failureInfo ?? { outcome, message: `"${step.id}": ${summary}`, source: "fanout_item_failed" } } : {}),
     items: values,
   };
+  const changes = results.flatMap((r, item) => (r && r.result.status === "complete" ? (r.changes ?? []).map((c) => ({ ...c, item })) : []));
+  if (changes.length) aggregate.changes = changes;
   if (hard) storeResult(ctx, step.id, aggregate);
   return aggregate;
 }
@@ -1096,7 +1147,7 @@ function resolveMultiRoutes(
   storeResult(ctx, step.id, decision);
   const templateCtx: TemplateContext = {
     task: ctx.task, inputs: {}, results: ctx.results,
-    loopCounters: ctx.loopCounters, loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput,
+    loopCounters: ctx.loopCounters, loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput, context: ctx.runContext,
   };
   const targets: string[] = [];
   const items = new Map<string, unknown[]>();
@@ -1130,8 +1181,8 @@ function resolveMultiRoutes(
 }
 
 /**
- * Decide a fork branch through the decider chain (autonomous mode,
- * `__auto_decide__`, and `__custom_decide__` paths). The `agent` entry spawns
+ * Decide a fork branch through the decider chain (fork fallback, parent
+ * delegation via `decide` or free text). The `agent` entry spawns
  * the fork's decision agent (the built-in `flow-decision` when the fork has no
  * `agent:`). When every entry fails, `exhausted` is set and the step result is
  * a failed AgentResult — never a default branch.
@@ -1146,7 +1197,7 @@ async function decideForkBranch(
   const templateCtx: TemplateContext = {
     task: ctx.task, inputs: {},
     results: ctx.results,
-    loopCounters: ctx.loopCounters, loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput,
+    loopCounters: ctx.loopCounters, loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput, context: ctx.runContext,
   };
 
   const baseTask = step.task
@@ -1203,6 +1254,37 @@ async function decideForkBranch(
 }
 
 /**
+ * `ask_parent` and extension-prompt wiring for the agent of an `agent` or
+ * `agent-decision` step. Attached + switch on → the tool and prompts reach the
+ * parent; attached + switch off → no tool, prompts resolve cancelled; detached
+ * → the host's prompt handler (agent steps only). See change:
+ * flow-context-and-parent-asks.
+ */
+function askWiring(
+  step: AgentStep | AgentDecisionStep,
+  options: FlowRunOptions,
+  where: { stepId: string; agent: string; item?: ItemRef },
+): {
+  askParentTool?: ReturnType<typeof makeAskParentTool>;
+  askStatus: "can" | "cannot";
+  onExtensionUIRequest?: (request: any, respond: (response: any) => void) => void;
+} {
+  if (options.parent) {
+    if (!effectiveAsk(step, options.flow)) return { askStatus: "cannot", onExtensionUIRequest: (_request, respond) => respond({ cancelled: true }) };
+    return {
+      askParentTool: makeAskParentTool(options.parent.ask, where),
+      askStatus: "can",
+      onExtensionUIRequest: (request, respond) => askParentForExtensionPrompt(options, request, respond, where),
+    };
+  }
+  if (step.stepType === "agent" && options.onExtensionUIRequest) {
+    const host = options.onExtensionUIRequest;
+    return { askStatus: "cannot", onExtensionUIRequest: (request, respond) => host(where.agent, request, respond, { stepId: where.stepId, ...(where.item ? { item: where.item } : {}) }) };
+  }
+  return { askStatus: "cannot" };
+}
+
+/**
  * A worker agent's extension prompt (`ctx.ui.select/confirm/input`) in a
  * parent-attached run becomes a parent question. See change: add-flow-parent-mailbox.
  */
@@ -1235,7 +1317,7 @@ function askParentForExtensionPrompt(
 }
 
 /**
- * A parent-attached fork asks the parent (autonomous mode does not apply).
+ * A parent-attached fork with its ask switch on asks the parent.
  * `reask` set → the one retry after an exhausted delegation: options only.
  */
 async function executeForkViaParent(
@@ -1257,9 +1339,15 @@ async function executeForkViaParent(
     ...(step.multiSelect ? { multiSelect: true } : {}),
     allowCustom: !reask && !!step.allowCustom,
     canDecide,
-    ...(step.ask_timeout_s ? { timeoutS: step.ask_timeout_s, default: step.ask_default } : {}),
+    ...(step.ask_timeout_s ? { timeoutS: step.ask_timeout_s } : {}),
+    ...(step.ask_default !== undefined ? { default: step.ask_default } : {}),
+    ...(step.ask_context ? { payload: expandAskContext(step, ctx) } : {}),
   }, options.signal);
-  if (r.via === "cancel" || (r.via === "timeout" && r.answer === undefined)) throw new FlowCancelledError();
+  if (r.via === "cancel") throw new FlowCancelledError();
+  if (r.via === "timeout" && r.answer === undefined) {
+    options.onAgentComplete?.(forkAgentName, step.id, forkResult("No answer (timed out)"), { nodeKind: "fork" });
+    return forkFallback(step, ctx, options);
+  }
 
   const delegate = r.via === "reply" && (r.decide || (typeof r.answer === "string" && !step.options.includes(r.answer)));
   if (delegate) {
@@ -1273,6 +1361,15 @@ async function executeForkViaParent(
   }
   const answer = r.answer as string | string[];
   return applyForkAnswer(step, ctx, options, forkAgentName, answer, r.via === "reply" ? r.notes : undefined);
+}
+
+/** Expand a fork's `ask_context:` templates into its question payload. */
+function expandAskContext(step: ForkStep, ctx: FlowContext): Record<string, unknown> {
+  const templateCtx: TemplateContext = {
+    task: ctx.task, inputs: {}, results: ctx.results,
+    loopCounters: ctx.loopCounters, loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput, context: ctx.runContext,
+  };
+  return Object.fromEntries(Object.entries(step.ask_context ?? {}).map(([k, tpl]) => [k, expandTemplateVariables(tpl, templateCtx)]));
 }
 
 const forkResult = (summary: string): AgentResult => ({
@@ -1326,66 +1423,56 @@ async function executeForkStep(step: ForkStep, ctx: FlowContext, options: FlowRu
   const expandedQuestion = expandTemplateVariables(step.question, {
     task: ctx.task, inputs: {},
     results: ctx.results,
-    loopCounters: ctx.loopCounters, loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput,
+    loopCounters: ctx.loopCounters, loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput, context: ctx.runContext,
   });
 
-  // ── Parent-attached run: the parent answers (change: add-flow-parent-mailbox) ──
-  if (options.parent) return executeForkViaParent(step, ctx, options, expandedQuestion);
+  // ── Parent-attached run with the switch on: the parent answers ──
+  if (options.parent && effectiveAsk(step, options.flow)) return executeForkViaParent(step, ctx, options, expandedQuestion);
 
-  // ── Autonomous mode: auto-decide via agent (named agent, or built-in flow-decision) ──
-  if (options.isAutonomous?.()) {
-    return (await decideForkBranch(step, ctx, options)).stepResult;
-  }
-
-  // Signal that the fork step is active (waiting for user input)
-  const forkAgentName = step.agent || "fork";
-  options.onAgentStarted?.(forkAgentName, step.id, undefined, { nodeKind: "fork" });
-
-  const extra: Record<string, boolean | Record<string, string>> = {};
-  if (step.multiSelect) extra.multiSelect = true;
-  if (step.allowCustom) extra.allowCustom = true;
-  // Pass branch mapping and agent info for UI enhancement
-  if (step.branches) extra.branches = step.branches;
-  const canAutoDecide = hasAutoDecider(step, options);
-  if (canAutoDecide) extra.hasAutoAgent = true;
-
-  const response = await options.askUser(expandedQuestion, "select", step.options, extra);
-
-  // Handle auto-decide: user chose to let the agent decide this fork
-  if (response.answer === "__auto_decide__" && canAutoDecide) {
-    options.onAgentComplete?.(forkAgentName, step.id, forkResult("Auto-decide"), { nodeKind: "fork" });
-    return askAgainIfExhausted(step, ctx, options, await decideForkBranch(step, ctx, options));
-  }
-
-  // Handle custom-decide: user typed freetext via "Other (describe)"
-  if (response.answer === "__custom_decide__" && canAutoDecide) {
-    options.onAgentComplete?.(forkAgentName, step.id, forkResult(response.notes || "Custom"), { nodeKind: "fork" });
-    return askAgainIfExhausted(step, ctx, options, await decideForkBranch(step, ctx, options, response.notes));
-  }
-
-  // User selected an option directly
-  return applyForkAnswer(step, ctx, options, forkAgentName, response.answer, response.notes);
-}
-
-/** A fork can be decided without the user when it has an agent, a decider chain or a flow decision_agent. */
-function hasAutoDecider(step: ForkStep, options: FlowRunOptions): boolean {
-  return !!(step.agent || step.decider?.entries || options.flow.decider?.entries || options.flow.decision_agent || options.decider?.entries);
+  // ── Nobody to ask (detached run, or ask: false): the fixed fallback ──
+  return forkFallback(step, ctx, options);
 }
 
 /**
- * Interactive fork whose decider chain was exhausted: tell the user and ask
- * again with the same options (never a silent default branch).
+ * A fork that gets no answer: `ask_default`, else its decider chain, else a
+ * soft failure (`on_error`, or a hard fail naming the fork). Never the first
+ * option. See change: flow-context-and-parent-asks.
  */
-async function askAgainIfExhausted(
-  step: ForkStep,
-  ctx: FlowContext,
-  options: FlowRunOptions,
-  decided: { stepResult: StepResult; exhausted: boolean },
-): Promise<StepResult> {
-  if (!decided.exhausted) return decided.stepResult;
-  if (options.signal?.aborted) throw new FlowCancelledError();
-  options.onNotify?.(`Fork "${step.id}": no decider produced a valid answer — please choose an option.`);
-  return executeForkStep(step, ctx, options);
+async function forkFallback(step: ForkStep, ctx: FlowContext, options: FlowRunOptions): Promise<StepResult> {
+  if (step.ask_default !== undefined) {
+    const forkAgentName = step.agent || "fork";
+    options.onAgentStarted?.(forkAgentName, step.id, undefined, { nodeKind: "fork" });
+    return applyForkAnswer(step, ctx, options, forkAgentName, step.ask_default, "ask_default (no answer)");
+  }
+  if (hasAutoDecider(step, options)) return (await decideForkBranch(step, ctx, options)).stepResult;
+  const msg = `Fork "${step.id}" got no answer and has no fallback (declare ask_default, a decider, or on_error).`;
+  const failed: AgentResult = {
+    success: false, output: msg, stderr: msg, exitCode: 1,
+    result: { status: "error" as const, files: [], artifacts: "", summary: msg },
+    toolCalls: [], duration: 0, tokens: { input: 0, output: 0 },
+    outcome: "soft",
+    failureInfo: { outcome: "soft", message: msg, source: "fork_no_answer" },
+  };
+  options.onAgentStarted?.(step.agent || "fork", step.id, undefined, { nodeKind: "fork" });
+  options.onAgentComplete?.(step.agent || "fork", step.id, failed, { nodeKind: "fork" });
+  return routeExhaustedDecision(failed, step.on_error);
+}
+
+/**
+ * The step's ask switch: its own `ask`, else the flow's `ask`, else the type
+ * default (`agent` / `fork` → true, `agent-decision` → false). Code steps have
+ * no switch (their handler decides). See change: flow-context-and-parent-asks.
+ */
+export function effectiveAsk(step: FlowStep, flow: FlowConfig): boolean {
+  const own = (step as { ask?: boolean }).ask;
+  if (own !== undefined) return own;
+  if (flow.ask !== undefined) return flow.ask;
+  return step.stepType === "agent" || step.stepType === "fork";
+}
+
+/** A fork can be decided without the parent when it has an agent, a decider chain or a flow decision_agent. */
+function hasAutoDecider(step: ForkStep, options: FlowRunOptions): boolean {
+  return !!(step.agent || step.decider?.entries || options.flow.decider?.entries || options.flow.decision_agent || options.decider?.entries);
 }
 
 /** Store fork context so the branch step receives it as autowired context */
@@ -1457,7 +1544,7 @@ async function executeAgentDecisionStep(step: AgentDecisionStep, ctx: FlowContex
   const templateCtx: TemplateContext = {
     task: ctx.task, inputs: {},
     results: ctx.results,
-    loopCounters: ctx.loopCounters, loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput,
+    loopCounters: ctx.loopCounters, loopMaxIterations: ctx.loopMaxIterations, flowInput: ctx.flowInput, context: ctx.runContext,
   };
   const decisionTask = expandTemplateVariables(step.task, templateCtx);
 
@@ -1496,6 +1583,8 @@ async function executeAgentDecisionStep(step: AgentDecisionStep, ctx: FlowContex
         extraCustomTools: filterExtensionTools(options.extraCustomTools, decisionConfig.tools),
         decisionBranches: branchNames,
         decisionMulti: step.multi === true,
+        ...askWiring(step, options, { stepId: step.id, agent: agentName }),
+        contextKeys: contextKeysFor(step, options.flow),
         onToolCall: (name, input) => options.onToolCall?.(agentName, step.id, name, input),
         onToolResult: (name, output, err) => options.onToolResult?.(agentName, step.id, name, output, err),
         onAssistantText: (text) => options.onAssistantText?.(agentName, step.id, text),
@@ -1727,7 +1816,48 @@ export function validateFlowInput(flow: FlowConfig, input: Record<string, unknow
   return null;
 }
 
+/** Declared defaults; written values replace them (change: flow-context-and-parent-asks). */
+function initialRunContext(flow: FlowConfig): Record<string, unknown> {
+  const rc: Record<string, unknown> = {};
+  for (const k of flow.context ?? []) if (k.default !== undefined) rc[k.name] = k.default;
+  return rc;
+}
+
+/** The step's `writes_context` keys with their declarations. */
+function contextKeysFor(step: FlowStep, flow: FlowConfig): ContextKeyDecl[] | undefined {
+  const keys = (step as { writes_context?: string[] }).writes_context;
+  if (!keys?.length) return undefined;
+  return (flow.context ?? []).filter((k) => keys.includes(k.name));
+}
+
+/**
+ * Cap one stored context value / patch: a longer string (or the JSON of a
+ * longer non-string) is cut to `max` bytes plus a marker with its size.
+ */
+export function capContextValue(value: unknown, max: number): unknown {
+  const text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+  const size = Buffer.byteLength(text);
+  if (size <= max) return value;
+  return `${Buffer.from(text).subarray(0, max).toString()}\n…[truncated: original ${size} bytes]`;
+}
+
 function storeResult(ctx: FlowContext, stepId: string, result: AgentResult): void {
+  // A step's context writes and file changes apply only when it completes
+  // (change: flow-context-and-parent-asks).
+  if (result.result.status === "complete") {
+    const max = ctx.contextValueMaxBytes ?? DEFAULT_CONTEXT_VALUE_MAX_BYTES;
+    for (const [key, raw] of Object.entries(result.contextWrites ?? {})) {
+      const value = capContextValue(raw, max);
+      ctx.runContext[key] = value;
+      ctx.onContextWrite?.(stepId, key, value);
+    }
+    if (result.changes?.length) {
+      const list = (ctx.runContext.changes ??= []) as ChangeEntry[];
+      for (const c of result.changes) {
+        list.push({ step: stepId, ...(c.item !== undefined ? { item: c.item } : {}), path: c.path, patch: capContextValue(c.patch, max) as string });
+      }
+    }
+  }
   ctx.results[stepId] = {
     fullOutput: result.output,
     status: result.result.status,

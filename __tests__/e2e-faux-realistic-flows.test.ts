@@ -507,20 +507,20 @@ const RECHECK_TS = `export default async function recheck(input) {
 `;
 
 describe("e2e realistic 4: doc writer with an interactive revise/publish fork", () => {
-  it("user picks revise, the critique re-runs, then free text 'ship it' is mapped to publish by the editor", async () => {
+  it("the parent picks revise, the critique re-runs, then free text 'ship it' is mapped to publish by the editor", async () => {
     const { flow, agents } = author(DOC_YAML, [
       agentMd("writer"), agentMd("critic"), agentMd("publisher"), agentMd("editor", { desc: "maps author intent to a branch" }),
     ], { recheck: RECHECK_TS });
     const o = observe();
-    const asked: Array<{ question: string; options?: string[]; extra?: any }> = [];
+    const asked: Array<{ question: string; options?: string[]; allowCustom?: boolean }> = [];
     const replies = [
       { answer: "revise", notes: "tighten the intro" },
-      { answer: "__custom_decide__", notes: "looks good now, ship it" },
+      { answer: "looks good now, ship it" },
     ];
     const result = await runFaux({
       flow, agents, task: "the flows dashboard", maxTurns: 48,
-      isAutonomous: () => false,
-      askUser: async (question, _type, options, extra) => { asked.push({ question, options, extra }); return replies[asked.length - 1]; },
+
+      parent: (q) => { asked.push({ question: q.question, options: q.options, allowCustom: q.allowCustom }); return replies[asked.length - 1]; },
       responder: task((t) => {
         if (/The user was asked/.test(t)) { o.record("editor", t); return ok("mapped", { branch: /ship it/.test(t) ? "publish" : "revise" }); }
         if (t.startsWith("OUTLINE")) { o.record("outline", t); return ok("intro, setup, usage"); }
@@ -538,7 +538,7 @@ describe("e2e realistic 4: doc writer with an interactive revise/publish fork", 
     expect(asked).toHaveLength(2);
     expect(asked[0].question).toBe("The critic says: Intro is too long. Revise or publish?");
     expect(asked[0].options).toEqual(["revise", "publish"]);
-    expect(asked[0].extra?.allowCustom).toBe(true);
+    expect(asked[0].allowCustom).toBe(true);
     expect(asked[1].question).toBe("The critic says: Much better. Revise or publish?");
 
     // Loop: draft once, critique twice, revise once; the editor mapped the free text.

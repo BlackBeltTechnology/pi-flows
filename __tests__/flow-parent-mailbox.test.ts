@@ -12,18 +12,11 @@
  * `GOT:<tool>:<text>` (or `ERR:...` for an error result), so the test sees
  * exactly what the agent received.
  */
-import { describe, expect, it, vi, afterEach } from "vitest";
+import { describe, expect, it } from "vitest";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-
-const autonomous = vi.hoisted(() => ({ on: false }));
-vi.mock("../extensions/autonomous-mode.js", () => ({
-  isAutonomousMode: () => autonomous.on,
-  setAutonomousMode: (v: boolean) => { autonomous.on = v; },
-  activate: () => undefined,
-}));
 
 import { activate } from "../extensions/flow-engine/index.js";
 import { lastUserText, scriptFinish } from "./faux-harness.js";
@@ -89,7 +82,6 @@ async function boot(
 const text = (r: any) => (r?.content ?? []).map((b: any) => b.text ?? "").join("");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-afterEach(() => { autonomous.on = false; });
 
 const oneAsk = (args: unknown, tools = "read") => ({
   flows: { "t/ask": `name: ask\ndescription: d\nsteps:\n  - id: s\n    type: agent\n    agent: worker\n    task: ${call("ask_parent", args)}\n` },
@@ -177,8 +169,7 @@ describe("ask_parent", () => {
     expect(order).toEqual(["flow:question", "flow:answer", "flow:complete"]);
   });
 
-  it("is available despite a tools allowlist and with autonomous mode on", async () => {
-    autonomous.on = true;
+  it("is available despite a tools allowlist", async () => {
     const { flows, agents } = oneAsk({ question: "q" }, "read, grep");
     const t = await boot(flows, agents);
     await t.run({ flow: "t:ask", task: "go" });
@@ -450,8 +441,7 @@ const forkFlow = (extra = "", opts = "[fix, skip]") => ({
 });
 
 describe("fork steps ask the parent", () => {
-  it("parent picks a branch (autonomous on is ignored for attached runs); notes are kept", async () => {
-    autonomous.on = true;
+  it("parent picks a branch; notes are kept", async () => {
     const t = await boot(forkFlow(), { worker: agentMd("worker") });
     await t.run({ flow: "t:fork", task: "go" });
     await t.until(() => t.of("flow:question").length === 1);
@@ -497,15 +487,25 @@ describe("fork steps ask the parent", () => {
     for (const s of ["do-fix", "do-skip"]) expect(done.results?.[s]?.status ?? "skipped").not.toBe("complete");
   });
 
-  it("detached fork with autonomous off takes the first option without a question", async () => {
+  it("detached fork without a fallback fails instead of taking the first option", async () => {
     const t = await boot(forkFlow(), { worker: agentMd("worker") });
     await t.host.emit("flow:run", { flowName: "t:fork", task: "go" });
     const done = await t.complete();
     expect(t.of("flow:question")).toHaveLength(0);
-    expect(done.results["do-skip"].status).toBe("skipped");
+    expect(done.status).toBe("error");
+    for (const s of ["do-fix", "do-skip"]) expect(done.results?.[s]?.status ?? "skipped").not.toBe("complete");
   });
 
-  it("delegation: decide resolves through the decider without touching autonomous mode", async () => {
+  it("detached fork with ask_default takes it without a question", async () => {
+    const t = await boot(forkFlow("\n    ask_default: skip"), { worker: agentMd("worker") });
+    await t.host.emit("flow:run", { flowName: "t:fork", task: "go" });
+    const done = await t.complete();
+    expect(t.of("flow:question")).toHaveLength(0);
+    expect(done.results["do-fix"].status).toBe("skipped");
+    expect(done.results["do-skip"].status).not.toBe("skipped");
+  });
+
+  it("delegation: decide resolves through the decider", async () => {
     const t = await boot(forkFlow("\n    agent: router"), { worker: agentMd("worker"), router: agentMd("router") });
     await t.run({ flow: "t:fork", task: "go" });
     await t.until(() => t.of("flow:question").length === 1);
@@ -515,7 +515,6 @@ describe("fork steps ask the parent", () => {
     const done = await t.complete();
     expect(done.status).toBe("success");
     expect(done.results["do-fix"].status).not.toBe("skipped");
-    expect(autonomous.on).toBe(false);
   });
 
   it("exhausted delegation without on_error is re-asked once, options only", async () => {
@@ -674,9 +673,9 @@ describe("validation", () => {
     expect(errors(y).some((d: any) => /ask_default/.test(d.message))).toBe(true);
   });
 
-  it("ask_timeout_s and ask_default come together, timeout within 1..86400", () => {
+  it("ask_timeout_s needs ask_default; ask_default alone is the fallback; timeout within 1..86400", () => {
     expect(() => parseFlowYamlString(forkYaml("\n    ask_timeout_s: 30"), "<t>")).toThrow(/ask_default/);
-    expect(() => parseFlowYamlString(forkYaml("\n    ask_default: skip"), "<t>")).toThrow(/ask_timeout_s/);
+    expect(() => parseFlowYamlString(forkYaml("\n    ask_default: skip"), "<t>")).not.toThrow();
     expect(() => parseFlowYamlString(forkYaml("\n    ask_timeout_s: 0\n    ask_default: skip"), "<t>")).toThrow(/ask_timeout_s/);
     expect(() => parseFlowYamlString(forkYaml("\n    ask_timeout_s: 30\n    ask_default: skip"), "<t>")).not.toThrow();
   });

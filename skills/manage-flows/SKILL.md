@@ -1,6 +1,6 @@
 ---
 name: manage-flows
-description: Create and edit pi-flows flows and agents from the main session. Use when the user wants to create a new flow, add or change an agent, or edit an existing flow/agent. Covers agent frontmatter, flow YAML, step types (agent, fork, agent-decision, code, code-decision), model references, the flow_agents/flow_write tools, code-handler generation, write locations, editing an existing flow vs creating one, and fixing validation errors.
+description: Create and edit pi-flows flows and agents from the main session. Use when the user wants to create a new flow, add or change an agent, or edit an existing flow/agent. Covers agent frontmatter, flow YAML, step types (agent, fork, agent-decision, code, code-decision), run context, asking the parent (ask switch, fork fallback, ctx.parent.ask/tell), model references, the flow_agents/flow_write tools, code-handler generation, faux tests for every flow, write locations, editing an existing flow vs creating one, and fixing validation errors.
 ---
 
 # Manage Flows
@@ -28,6 +28,9 @@ Produce a **valid, robust, minimal** flow (plus any agents it needs) that the en
 - **DO** give each agent least-privilege `tools` and the narrowest `access` globs; one agent, one role.
 - **DO** wire **and** reference every declared input (`${{input.NAME}}`); keep the agent body and the step `inputs:` in lockstep.
 - **DO** edit in place when a flow/agent is named — read it first, then write back under the **same** namespace + name.
+- **DO** write a faux test (`flow.test.ts` next to `flow.yaml`) for **every** flow you create or change, in the same task (see **Testing flows**).
+- **DO** pass data on as run context (`context:` + `writes_context`) when many later steps need the same value, and give questions the facts the parent needs (`ask_context:`, `ask_parent`'s `context`, `ctx.parent.ask({ context })`).
+- **DO** set `ask: false` on agents that must never block on the parent, and give every fork a fallback (`ask_default`, a decider, or `on_error`).
 
 ## DON'T
 
@@ -60,7 +63,8 @@ Only create a new flow when no existing flow is named. The same rule applies to 
 3. For each role not already covered, author a purpose-built agent with `flow_agents` `op: "write"`. Do not repurpose infrastructure agents (`flow-decision`, `project-context-reader`) for unrelated tasks.
 4. Author the flow with `flow_write`. Wire every declared input. Fix any validation diagnostics and retry.
 5. For any `code`/`code-decision` node, implement its handler (see **Code handlers**).
-6. Tell the user the resulting command name (`/<namespace>:<name>`).
+6. Write or extend the flow's faux test, `flow.test.ts` next to `flow.yaml`, and run it (see **Testing flows**). Cover every fork/decision branch, every parent answer the flow can get, and the run-context values it writes.
+7. Tell the user the resulting command name (`/<namespace>:<name>`).
 
 ## Principles
 
@@ -82,6 +86,7 @@ Apply these when authoring — they are the difference between a flow that limps
 ```yaml
 steps:
   - id: implement
+    type: agent
     agent: implementer
     task: Implement ${{task}}
     on_error: report          # recoverable failure routes out, not halt
@@ -108,8 +113,9 @@ steps:
     max_iterations: 3         # REQUIRED for the backward edge; engine forces exit at the cap
 
   - id: report
+    type: agent
     agent: reporter
-    task: Summarize outcome. Verifier said: ${{result.verify.report}}
+    task: "Summarize outcome. Verifier said: ${{result.verify.report}}"
 ```
 
 The loop body references `${{loop.gate.iteration}}` / `${{loop.gate.max}}` to tell the agent how many tries remain.
@@ -203,6 +209,7 @@ task_prompt: "Task:"       # optional
 
 steps:
   - id: research
+    type: agent
     agent: code-reviewer
     task: Review ${{task}}
 ```
@@ -213,9 +220,10 @@ steps:
 
 There are five: **agent · fork · agent-decision · code · code-decision**. Presence checks and loops are expressed with the decision nodes below.
 
-1. **agent** — dispatch an agent.
+1. **agent** — dispatch an agent. `ask: false` removes its `ask_parent` tool (see **Asking the parent**).
    ```yaml
    - id: impl
+     type: agent
      agent: implementer
      task: Implement ${{task}}
      blockedBy: [research]
@@ -223,18 +231,21 @@ There are five: **agent · fork · agent-decision · code · code-decision**. Pr
        ctx: ${{result.research.summary}}
      on_error: handler        # optional — soft-failure routing
    ```
-2. **fork** — user (or `agent:` in autonomous mode) picks a branch.
+2. **fork** — the parent session's model picks a branch (attached run); with nobody to ask it uses its fallback.
    ```yaml
    - id: choose
      type: fork
      question: Which strategy?
      options: [Fast, Full]
      branches: { Fast: fast-impl, Full: full-impl }
-     agent: flow-decision     # autonomous-mode decider
+     agent: flow-decision     # decider: parent delegation (`decide`), free text, fallback
+     ask_default: Fast        # first fallback: detached run, ask: false, or no reply in time
+     ask_context:             # facts shown to the parent with the question
+       plan: ${{result.plan.summary}}
      allowCustom: false
      multiSelect: false
    ```
-   Branch keys must match `options` exactly.
+   Branch keys must match `options` exactly. Fallback order: `ask_default`, then the decider chain, then `on_error` / hard fail — never the first option.
 3. **agent-decision** — agent calls `finish({ branch })` to choose. Declare ≥2 branches (`label → stepId`).
    ```yaml
    - id: should-fix
@@ -281,13 +292,14 @@ Every node resolves to `success`, `soft`, or `hard`. `success` falls through to 
 
 ### Template variables
 
-Expanded in `task`, `inputs` values, and `question`. Not validated — a typo silently becomes empty string.
+Expanded in `task`, `inputs` values, `question`, `state` and `ask_context`. References are validated: an unknown step, output or context key is an error.
 
 - `${{task}}` — the user task.
 - `${{input.NAME}}` — input wired into this step.
 - `${{result.STEP_ID.status|summary|fullOutput|OUTPUTNAME}}` — `STEP_ID` is the step `id`, not the agent name. Standard fields: `status`, `summary`, `fullOutput`; everything else is a declared output.
 - `${{flow.input.NAME}}` — a typed flow-level input (see **Typed data** below).
 - `${{loop.STEP_ID.iteration|max}}` — loop counters (1-based iteration; `max` = the node's `max_iterations`).
+- `${{context.KEY}}` — a declared run-context key (current value, else its `default`, else `""`), or the built-in `changes` (see **Run context**).
 
 Wire data between steps via `inputs:` (producer declares `outputs`; the consuming step supplies values). A producer must run *before* a consumer (via `blockedBy` or routing).
 
@@ -304,7 +316,7 @@ A `code`/`code-decision` node runs the **default export** of a `.ts` module, inv
 
 - `input: Record<string, unknown>` — the step's declared `inputs`. A whole-value reference is delivered as its real type; an embedded reference is a JIT-serialized string (see **Typed data**).
 - return — an object containing **exactly** the declared `outputs`, each holding any JSON-compatible value (string/number/boolean/object/array/null — stored typed, not stringified). A missing or undeclared key is a soft failure. A `code-decision` also returns `branch: "<label>"`.
-- `ctx: CodeNodeContext` — `signal` (cooperative abort; respect it, and a `timeout:` aborts it), `cwd`, `logger(msg)` (program-log output, surfaced on the node's card), `setSummary(text)`, `flowName`, `stepId`, `task`.
+- `ctx: CodeNodeContext` — `signal` (cooperative abort; respect it, and a `timeout:` aborts it), `cwd`, `logger(msg)` (program-log output, surfaced on the node's card), `setSummary(text)`, `flowName`, `stepId`, `task`, `context` (`get` / `set`, see **Run context**) and `parent` (`ask` / `tell`, see **Asking the parent**).
 - failure: a plain `throw` (or a contract/coercion/timeout/missing-handler failure) is **soft** (routes `on_error`); `throw new FlowHardError(msg)` is **hard** (halts the flow). Import `FlowHardError` from `@blackbelt-technology/pi-flows`.
 
 ### Where the template generates
@@ -336,9 +348,14 @@ interface Output { valid: string; nav_record: string }
 
 export default async function (input: Input, ctx: CodeNodeContext): Promise<Output> {
   // TODO: implement code node "validate"
+  // Ask the parent session (never rejects; a detached run resolves "no-parent" at once):
+  // const r = await ctx.parent.ask({ question: "Proceed?", options: ["yes", "no"], timeoutS: 300, default: "no", context: { /* facts */ } });
+  // ... (switch on r.via: "reply" | "timeout" | "cancel" | "no-parent"; ctx.parent.tell("note"))
   return { valid: "", nav_record: "" };
 }
 ```
+
+When the flow declares `context:`, the scaffold also types `ctx.context` (`interface ContextValues`, `type Writable`): `get` by key, `set` only the node's `writes_context` keys with their declared types.
 
 For a `code-decision` node (inputs `{valid}`, branches `{approve, reject}`) the scaffold adds a typed `Branch` union so a wrong label is a compile error:
 
@@ -356,6 +373,161 @@ export default async function (input: Input, ctx: CodeNodeContext): Promise<{ br
 ```
 
 Keep the `interface Input`/`Output` blocks in sync with the YAML — if they drift from the declared `inputs`/`outputs`, `flow_write`/`/flows:generate` emit a non-fatal **drift warning** (runtime shape validation is the backstop). Handlers run in-process via dynamic import (jiti handles `.ts`).
+
+## Run context
+
+Declared, run-scoped values that any step writes and any later step reads as a default — instead of wiring the same `${{result.X.y}}` through every step.
+
+```yaml
+name: triage
+description: find the ticket, then fix it
+context:
+  - name: ticket                 # type defaults to string
+  - name: risk
+    type: number                 # string | number | boolean | object | array
+    default: 0
+steps:
+  - id: find
+    type: agent
+    agent: researcher
+    task: Find the ticket for ${{task}}
+    writes_context: [ticket, risk]
+  - id: fix
+    type: agent
+    agent: developer
+    blockedBy: [find]
+    task: Fix ${{task}} for ticket ${{context.ticket}} (risk ${{context.risk}})
+```
+
+- **Write** — only keys listed in the step's `writes_context` (agent, agent-decision, code, code-decision; not forks, not fan-out targets). An agent writes with `finish({ summary, context: { ticket: "ABC-1" } })`; a code handler with `ctx.context.set("risk", 3)` (an undeclared key or wrong type throws → soft failure).
+- **When** — writes apply only if the step completes (`complete`), in completion order: a later write replaces an earlier one. Two unordered writers of one key get a validation warning.
+- **Read** — `${{context.KEY}}` anywhere a template is allowed; `ctx.context.get("KEY")` in code. A whole-value code input `"${{context.KEY}}"` arrives in its declared type.
+- **`changes`** (built-in, read-only) — `{ step, item?, path, patch }` per file an agent changed through `edit`/`write` (shell changes are not recorded). Questions show only paths with `+n -m`.
+
+## Asking the parent
+
+A run started by `flow_run`, by `flow:run` with `notifyParent: true`, or by a slash command in a session with a UI is **attached**: its questions go to the main session's model (which may ask the user). Every other run is **detached** and never asks. `parent: required` at flow level refuses a detached start.
+
+**Ask switch** — `ask: true | false` on `agent`, `agent-decision` and `fork` steps; a flow-level `ask:` sets the default (`agent`/`fork` default `true`, `agent-decision` `false`). Code nodes have no switch: they ask exactly when the handler calls `ctx.parent.ask`.
+
+- **Agents** — `ask: true` adds the `ask_parent` tool (and routes extension prompts to the parent); `ask: false` removes it, so an agent that must never block simply cannot ask. Each agent's prompt says whether it can ask. Fork deciders never get `ask_parent`.
+  ```yaml
+  - id: implement
+    type: agent
+    agent: developer
+    task: Implement ${{task}}
+    ask: false                # never blocks on the parent; decides and states assumptions
+  ```
+- **Forks** — `ask: true` asks the parent (who may reply, or `decide` to delegate to the decider). No answer possible (detached, `ask: false`, or no reply before the timeout) → **fallback**: `ask_default`, else the decider chain, else `on_error` / hard fail. Validation rejects `ask: false` with no fallback.
+- **Context with every question** — the parent sees a block with the run-context values, changed files, upstream step summaries and the asker's payload: fork `ask_context:` (templates), `ask_parent({ question, context: { … } })`, or `ctx.parent.ask({ context })`.
+- **Timeouts** — a question without its own timeout closes after `flows.askTimeoutS` (default 3600 s).
+
+**Code nodes** ask with an awaitable call that never rejects:
+
+```ts
+import type { CodeNodeContext } from "@blackbelt-technology/pi-flows";
+
+export default async function (input: { diff: string }, ctx: CodeNodeContext): Promise<{ applied: boolean }> {
+  ctx.parent.tell(`Schema diff: ${input.diff}`);            // one-way note (false when detached)
+  const r = await ctx.parent.ask({
+    question: "Apply the 3 pending migrations?",
+    options: ["apply", "skip"],
+    timeoutS: 300,
+    default: "skip",
+    context: { diff: input.diff },                          // shown to the parent
+  });
+  switch (r.via) {
+    case "reply": return { applied: r.answer === "apply" };
+    case "timeout": return { applied: r.answer === "apply" }; // r.answer is the default
+    case "cancel": throw new Error("run stopped while asking");
+    case "no-parent": return { applied: false };              // detached: decide here
+  }
+}
+```
+
+## Testing flows
+
+**Every flow you create or change gets a faux test in the same task:** `flow.test.ts` next to its `flow.yaml`, written with `@blackbelt-technology/pi-flows/testing`. It runs the real engine against scripted model responses — no network, no credentials.
+
+- Cover **every branch** of every fork and decision, **every parent answer** the flow can get (reply, `decide`, `"timeout"`), the detached fallback, and the **run-context values** it writes.
+- `runFauxFlow({ flow, agents, responder, parent?, codeHandlers? })` — `responder(task, model, context)` returns each agent turn (`scriptFinish({ status, summary, branch?, context?, ...outputs })`, `scriptAskParent({ question })`); `parent(q)` answers questions (`{ answer }`, `{ decide: true }`, `"timeout"`, `"cancel"`); no `parent` = detached run.
+- Assert on `run.results`, `run.questions` (with `context` and `closed`), `run.tells` and `run.context`.
+- Vitest's default `include` picks up `.pi/flows/**/flow.test.ts`; if the project overrides `test.include`, add `".pi/flows/**/*.test.ts"`.
+
+### Example test
+
+```ts
+import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { makeAgent, parseFlowYamlString, runFauxFlow, scriptFinish } from "@blackbelt-technology/pi-flows/testing";
+
+const flow = parseFlowYamlString(readFileSync(join(__dirname, "flow.yaml"), "utf8"), "flow.yaml");
+const agents = ["reviewer", "fixer", "shipper"].map((name) => makeAgent({ name, model: "faux/faux-1" }));
+
+// Every agent turn: the reviewer reports a finding and writes the ticket; the others just finish.
+const responder = (task: string) =>
+  /review/i.test(task)
+    ? scriptFinish({ status: "complete", summary: "1 finding", context: { ticket: "ABC-1" } })
+    : scriptFinish({ status: "complete", summary: "done" });
+
+describe("review-ship flow", () => {
+  it("the parent picks fix: the fixer runs, the question carries the review", async () => {
+    const run = await runFauxFlow({ flow, agents, responder, parent: () => ({ answer: "fix" }) });
+    expect(run.results.fix.status).toBe("complete");
+    expect(run.results.ship.status).toBe("skipped");
+    expect(run.questions[0].context?.values).toEqual({ ticket: "ABC-1" });
+    expect(run.questions[0].context?.upstream).toEqual({ review: "1 finding" });
+  });
+
+  it("the parent picks ship", async () => {
+    const run = await runFauxFlow({ flow, agents, responder, parent: () => ({ answer: "ship" }) });
+    expect(run.results.ship.status).toBe("complete");
+    expect(run.results.fix.status).toBe("skipped");
+  });
+
+  it("detached: the fork falls back to ask_default (fix)", async () => {
+    const run = await runFauxFlow({ flow, agents, responder });
+    expect(run.questions).toEqual([]);
+    expect(run.results.fix.status).toBe("complete");
+    expect(run.context.ticket).toBe("ABC-1");
+  });
+});
+```
+
+The flow it tests:
+
+```yaml
+name: review-ship
+description: review, then the parent decides to fix or ship
+context:
+  - name: ticket
+steps:
+  - id: review
+    type: agent
+    agent: reviewer
+    task: Review ${{task}}
+    writes_context: [ticket]
+  - id: decide
+    type: fork
+    blockedBy: [review]
+    question: "Review of ticket ${{context.ticket}}: fix or ship?"
+    options: [fix, ship]
+    ask_default: fix
+    ask_context:
+      finding: ${{result.review.summary}}
+    branches:
+      fix: fix
+      ship: ship
+  - id: fix
+    type: agent
+    agent: fixer
+    task: Fix ${{task}} (ticket ${{context.ticket}})
+  - id: ship
+    type: agent
+    agent: shipper
+    task: Ship ${{task}}
+```
 
 ## Write locations (discovery)
 
@@ -379,3 +551,6 @@ Both writing tools validate before writing. On failure they return `{ written: f
 - **Reserved output `branch`** declared as a data output on a `code-decision` → remove it from `outputs` (it is the routing key).
 - **Unknown tool in `tools:`** → use a valid tool name (see the standard list above) or an extension-registered tool name.
 - **Invalid YAML** → fix indentation/quoting; re-validate.
+- **Undeclared context key** in `writes_context` or `${{context.KEY}}` → declare it under the flow's `context:` (or fix the typo).
+- **`ask: false` fork with no fallback** → add `ask_default`, an `agent:`/`decider:`, or `on_error`.
+- **`ask` on a code node** → remove it; a code node asks only when its handler calls `ctx.parent.ask`.

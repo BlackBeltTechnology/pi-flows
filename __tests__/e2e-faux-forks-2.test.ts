@@ -1,5 +1,5 @@
 /**
- * End-to-end faux scenarios for `fork` steps — part 2: autonomous decisions,
+ * End-to-end faux scenarios for `fork` steps — part 2: decisions without the parent (fork fallback),
  * decision failures, forks in larger graphs (loops, fan-in, skipped targets),
  * and the allowCustom validator diagnostic.
  * (docs/flows.md › Fork Step, Decision agent selection, Decider chain, Loops.)
@@ -44,7 +44,6 @@ const respond = (pick: (t: string) => string | undefined) => (t: string): FauxRe
   return b ? scriptFinish({ status: "complete", summary: "decided", branch: b }) : scriptSlowText("No strong opinion.");
 };
 const ran = (r: FlowResult, id: string) => r.results[id]?.status === "complete";
-const noAsk = () => { throw new Error("autonomous fork must not ask the user"); };
 
 // ── Fixture: triage → fork(severity) → page / ticket / ignore, with recovery ──
 
@@ -86,7 +85,7 @@ const AGENTS = ["worker", "step-router", "flow-router", "settings-router"];
 
 // ── 1. Autonomous selection chain ──────────────────────────────────────────
 
-describe("e2e faux forks: autonomous decision-agent selection", () => {
+describe("e2e faux forks: fallback decision-agent selection", () => {
   const cases: Array<{ label: string; head?: string; fork?: string; settings?: string; expectAgent: string }> = [
     { label: "step agent beats flow decision_agent and settings", head: "decision_agent: flow-router\n", fork: "    agent: step-router\n", settings: "settings-router", expectAgent: "step-router" },
     { label: "flow decision_agent beats settings", head: "decision_agent: flow-router\n", settings: "settings-router", expectAgent: "flow-router" },
@@ -97,7 +96,7 @@ describe("e2e faux forks: autonomous decision-agent selection", () => {
       const { flow, agents } = author(TRIAGE(c), AGENTS);
       const who: Array<[string, string]> = [];
       const r = await runFaux({
-        flow, agents, isAutonomous: () => true, askUser: noAsk, decisionAgent: c.settings,
+        flow, agents, decisionAgent: c.settings, decider: { entries: ["agent"] },
         responder: respond(() => "ticket"), onAgentStarted: (n, s) => who.push([n, s]),
       });
       expect(r.status).toBe("success");
@@ -112,7 +111,7 @@ describe("e2e faux forks: autonomous decision-agent selection", () => {
     const { flow, agents } = author(TRIAGE(), ["worker"], [BUILTIN_DECISION_MD]);
     const who: Array<[string, string]> = [];
     const r = await runFaux({
-      flow, agents, isAutonomous: () => true, askUser: noAsk,
+      flow, agents, decider: { entries: ["agent"] },
       responder: respond(() => "page"), onAgentStarted: (n, s) => who.push([n, s]),
     });
     expect(r.status).toBe("success");
@@ -131,7 +130,7 @@ describe("e2e faux forks: decision agent task", () => {
     }), AGENTS);
     const tasks: string[] = [];
     const r = await runFaux({
-      flow, agents, task: "disk-full on db-3", isAutonomous: () => true, askUser: noAsk,
+      flow, agents, task: "disk-full on db-3",
       responder: (t) => { if (DECISION.test(t)) tasks.push(t); return respond(() => "page")(t); },
     });
     expect(r.status).toBe("success");
@@ -153,7 +152,7 @@ describe("e2e faux forks: decision agent task", () => {
     }), AGENTS);
     const tasks: string[] = [];
     await runFaux({
-      flow, agents, task: "cpu spike", isAutonomous: () => true, askUser: noAsk,
+      flow, agents, task: "cpu spike",
       responder: (t) => { if (DECISION.test(t)) tasks.push(t); return respond(() => "ignore")(t); },
     });
     expect(tasks[0]).toContain("@@ROUTER classify cpu spike given TRIAGE done");
@@ -169,7 +168,7 @@ describe("e2e faux forks: decision agent task", () => {
     const { flow, agents } = author(yaml, AGENTS);
     const tasks: string[] = [];
     const r = await runFaux({
-      flow, agents, isAutonomous: () => true, askUser: noAsk,
+      flow, agents,
       responder: (t) => { if (DECISION.test(t)) tasks.push(t); return respond(() => "ticket")(t); },
     });
     expect(tasks[0]).toContain("- page: customer-facing outage");
@@ -181,7 +180,7 @@ describe("e2e faux forks: decision agent task", () => {
     const { flow, agents } = author(TRIAGE({ head: "decision_agent: flow-router\n" }), AGENTS);
     const tasks: string[] = [];
     await runFaux({
-      flow, agents, task: "cert expiry", isAutonomous: () => true, askUser: noAsk,
+      flow, agents, task: "cert expiry",
       responder: (t) => { if (DECISION.test(t)) tasks.push(t); return respond(() => "ticket")(t); },
     });
     expect(tasks[0]).toContain("How severe is cert expiry? Triage: TRIAGE done");
@@ -191,13 +190,13 @@ describe("e2e faux forks: decision agent task", () => {
 
 // ── 3. Decision failures ───────────────────────────────────────────────────
 
-describe("e2e faux forks: autonomous decision failures", () => {
+describe("e2e faux forks: fallback decision failures", () => {
   for (const status of ["blocked", "error"] as const) {
     it(`decision agent finishing "${status}" with a branch does NOT route; on_error recovers`, async () => {
       const { flow, agents } = author(TRIAGE({ head: "decision_agent: flow-router\n", fork: "    on_error: recover\n" }), AGENTS);
       const events: DecisionEvent[] = [];
       const r = await runFaux({
-        flow, agents, isAutonomous: () => true, askUser: noAsk, onDecision: (e) => events.push(e),
+        flow, agents, onDecision: (e) => events.push(e),
         responder: (t) => DECISION.test(t) ? scriptFinish({ status, summary: "unsure", branch: "page" }) : work(t),
       });
       expect(r.status).toBe("success");
@@ -214,7 +213,7 @@ describe("e2e faux forks: autonomous decision failures", () => {
     const { flow, agents } = author(TRIAGE({ head: "decision_agent: flow-router\n" }), AGENTS);
     const started: string[] = [];
     const r = await runFaux({
-      flow, agents, isAutonomous: () => true, askUser: noAsk, onAgentStarted: (_n, s) => started.push(s),
+      flow, agents, onAgentStarted: (_n, s) => started.push(s),
       responder: (t) => DECISION.test(t) ? scriptFinish({ status: "blocked", summary: "need a human", branch: "ignore" }) : work(t),
     });
     expect(r.status).toBe("error");
@@ -223,7 +222,7 @@ describe("e2e faux forks: autonomous decision failures", () => {
 
   it("a decision agent that never names a branch fails the fork (no first-branch default); on_error routes", async () => {
     const { flow, agents } = author(TRIAGE({ head: "decision_agent: flow-router\n", fork: "    on_error: recover\n" }), AGENTS);
-    const r = await runFaux({ flow, agents, isAutonomous: () => true, askUser: noAsk, responder: respond(() => undefined) });
+    const r = await runFaux({ flow, agents, responder: respond(() => undefined) });
     expect(r.status).toBe("success");
     expect(r.results.severity.summary).toMatch(/no decider produced/i);
     expect(ran(r, "page")).toBe(false);
@@ -308,7 +307,7 @@ describe("e2e faux forks: forks in larger graphs", () => {
     const completed: string[] = [];
     const r = await runFaux({
       flow, agents, task: "the launch post", maxTurns: 48,
-      askUser: async (q) => { questions.push(q); return { answer: /pass 2/.test(q) ? "casual" : "formal" }; },
+      parent: ({ question: q }) => { questions.push(q); return { answer: /pass 2/.test(q) ? "casual" : "formal" }; },
       responder: respond(() => "again"), // reviewer never approves → cap forces the exit
       onAgentComplete: (_a, s) => completed.push(s),
     });
@@ -331,7 +330,7 @@ describe("e2e faux forks: forks in larger graphs", () => {
     const questions: string[] = [];
     const r = await runFaux({
       flow, agents, maxTurns: 48,
-      askUser: async (q) => { questions.push(q); return { answer: "casual" }; },
+      parent: ({ question: q }) => { questions.push(q); return { answer: "casual" }; },
       responder: respond((t) => (/REVIEW pass 2\//.test(t) ? "approved" : "again")),
     });
     expect(r.status).toBe("success");
@@ -374,7 +373,7 @@ steps:
     const r = await runFaux({
       flow, agents, responder: respond(() => undefined),
       onAgentStarted: (_n, s) => order.push(s),
-      askUser: async (q) => { questions.push(q); return { answer: "GCP" }; },
+      parent: ({ question: q }) => { questions.push(q); return { answer: "GCP" }; },
     });
     expect(r.status).toBe("success");
     expect(questions).toEqual(["AWS says AWS done; GCP says GCP done. Which?"]);
@@ -412,7 +411,7 @@ steps:
     const { flow, agents } = author(yaml, ["worker"]);
     const tasks: string[] = [];
     const r = await runFaux({
-      flow, agents, askUser: async () => ({ answer: "fast" }),
+      flow, agents, parent: () => ({ answer: "fast" }),
       responder: (t) => { if (/@@JOIN/.test(t)) tasks.push(t); return work(t); },
     });
     expect(r.status).toBe("success");
@@ -429,7 +428,7 @@ steps:
     const started: string[] = [];
     const r = await runFaux({
       flow, agents, responder: work,
-      askUser: async (q) => { questions.push(q); return { answer: q === "Lint first?" ? "skip-lint" : "hold" }; },
+      parent: ({ question: q }) => { questions.push(q); return { answer: q === "Lint first?" ? "skip-lint" : "hold" }; },
       onAgentStarted: (_n, s) => started.push(s),
     });
     expect(r.status).toBe("success");
@@ -444,7 +443,7 @@ steps:
     const { flow, agents } = author(TWO_FORKS, ["worker"]);
     const r = await runFaux({
       flow, agents, responder: work,
-      askUser: async (q) => ({ answer: q === "Lint first?" ? "skip-lint" : "hold" }),
+      parent: ({ question: q }) => ({ answer: q === "Lint first?" ? "skip-lint" : "hold" }),
     });
     expect(r.results.lint?.status).toBe("skipped");
   });

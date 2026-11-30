@@ -89,7 +89,7 @@ describe("FlowManager run identity + atomic single-run guard", () => {
       getSessionManager: () => undefined,
       getExtraAgentExtensions: () => [],
       getExtensionTools: () => [],
-      isAutonomous: () => false,
+
       getSkill: () => undefined,
     } as any;
   }

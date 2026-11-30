@@ -10,7 +10,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/faux";
-import { runFaux, scriptFinish } from "./faux-harness.js";
+import { runFaux, scriptFinish, type FauxQuestion } from "./faux-harness.js";
 import { parseFlowYamlString } from "../extensions/flow-engine/flow-parser-yaml.js";
 import { parseAgentString } from "../extensions/flow-engine/agent-parser.js";
 import { validateFlowContent } from "../extensions/flow-engine/tools/flow-validate.js";
@@ -517,16 +517,13 @@ ${extra}  - id: fixer
     task: "FINISH"
 `;
 
-  it("autonomous fork: the classifier decides (criteria = options), no prompt, no agent", async () => {
+  it("detached fork: the classifier decides (criteria = options), no question, no agent", async () => {
     const { flow, agents } = author(FORK("    decider: [system-one, agent]\n"));
     const seen: Asked[] = [];
-    let asked = 0;
     const { r, events, started } = await run(flow, agents, judgeSays({}), {
-      isAutonomous: () => true,
-      askUser: async () => { asked++; return { answer: "ship" }; },
       entryOverrides: { "system-one": cls("hold", 0.9, seen) },
     });
-    expect(asked).toBe(0);
+    expect((r as { questions: unknown[] }).questions).toEqual([]);
     expect(ran(r, "fixer")).toBe(true);
     expect(skipped(r, "finish")).toBe(true);
     expect(seen[0].question.criteria).toEqual({ ship: "ship", hold: "hold" });
@@ -537,13 +534,13 @@ ${extra}  - id: fixer
     expect(started.some((s) => s.name === "judge")).toBe(false);
   });
 
-  it("interactive fork: 'Other' free text is mapped by a classifier (state = question + userText)", async () => {
+  it("parent free text on a fork is mapped by a classifier (state = question + userText)", async () => {
     const { flow, agents } = author(FORK("    decider: [typesafe/jev-latest, agent]\n"));
     const seen: Asked[] = [];
     const prompts: Array<{ q: string; options?: string[] }> = [];
     const { r, events } = await run(flow, agents, judgeSays({}), {
       entryOverrides: { "typesafe/jev-latest": cls("ship", 0.9, seen) },
-      askUser: async (q: string, _t: string, options?: string[]) => { prompts.push({ q, options }); return { answer: "__custom_decide__", notes: "ship it anyway" }; },
+      parent: (q: FauxQuestion) => { prompts.push({ q: q.question, options: q.options }); return { answer: "ship it anyway" }; },
     });
     expect(prompts).toHaveLength(1);
     expect(prompts[0].options).toEqual(["ship", "hold"]);
@@ -557,17 +554,19 @@ ${extra}  - id: fixer
     expect(JSON.stringify(events)).not.toContain("ship it anyway");
   });
 
-  it("interactive 'Other' with an exhausted chain asks the user again (never a silent default)", async () => {
+  it("parent free text with an exhausted chain asks the parent again, options only (never a silent default)", async () => {
     const { flow, agents } = author(FORK("    decider: [system-one, agent]\n"));
     const prompts: string[] = [];
-    const answers = [{ answer: "__custom_decide__", notes: "dunno, whatever" }, { answer: "hold" }];
+    const answers = [{ answer: "dunno, whatever" }, { answer: "hold" }];
     // The decision agent never names a branch (plain text); workers finish normally.
     const noBranch = (t: string) => (/FIXER|FINISH/.test(t) ? scriptFinish({ status: "complete", summary: "worked" }) : fauxAssistantMessage([fauxText("no opinion")]));
     const { r, events } = await run(flow, agents, noBranch, {
       entryOverrides: { "system-one": failing("no-backend", "System One: no-backend") },
-      askUser: async (q: string) => { prompts.push(q); return answers.shift() ?? { answer: "hold" }; },
+      parent: (q: FauxQuestion) => { prompts.push(q.question); return answers.shift() ?? { answer: "hold" }; },
     });
-    expect(prompts).toEqual(["Ship it?", "Ship it?"]);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toBe("Ship it?");
+    expect(prompts[1]).toContain("Ship it?");
     // the user's second (direct) choice is what routed
     expect(ran(r, "fixer")).toBe(true);
     expect(skipped(r, "finish")).toBe(true);

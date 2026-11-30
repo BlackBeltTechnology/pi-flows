@@ -31,7 +31,7 @@ async function who(flow: FlowConfig, opts: { decisionAgent?: string; agentsList?
   const started: string[] = [];
   const r = await runFaux({
     flow, agents: opts.agentsList ?? agents, responder,
-    isAutonomous: () => true, decisionAgent: opts.decisionAgent,
+    decisionAgent: opts.decisionAgent,
     onAgentStarted: (name, stepId) => { if (stepId === "fk" || stepId === "dec") started.push(name); },
   });
   return { started, r };
@@ -50,11 +50,13 @@ describe("decision agent selection", () => {
   it("flow beats settings", async () => {
     expect((await who(forkFlow({ decision_agent: "my-router" }), { decisionAgent: "team-router" })).started[0]).toBe("my-router");
   });
+  // A detached fork decides only when it has a decider (change: flow-context-and-parent-asks);
+  // the built-in default is exercised through agent-decision, which always decides.
   it("built-in fallback", async () => {
-    expect((await who(forkFlow())).started[0]).toBe("flow-decision");
+    expect((await who(adFlow())).started[0]).toBe("flow-decision");
   });
   it("built-in flow-decision runs without a resolver on the parent model", async () => {
-    const { r } = await who(forkFlow());
+    const { r } = await who(adFlow());
     expect(r.results.next.status).toBe("complete");
   });
   it("configured agent missing → error naming agent and setting", async () => {

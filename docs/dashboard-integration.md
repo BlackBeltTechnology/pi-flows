@@ -145,7 +145,7 @@ This event fires from `FlowManager.onAgentComplete` (the fan-out point where all
 **Question lifecycle: `flow:question` / `flow:answer`** (change `add-flow-parent-mailbox`) — parent-attached runs emit one event per question opened and closed. Both are run-scoped (stamped with `runId`) and persisted via `FLOW_EVENT_NAME_MAP`: `flow:question` → `flow_question`, `flow:answer` → `flow_answer`. Emitted by `EventEmitObserver.onQuestion` / `onAnswer` in `extensions/flow-engine/flow-tui.ts`:
 ```typescript
 // flow:question
-{ question_id, runId, stepId, agent, item?, kind: "agent" | "extension" | "fork",
+{ question_id, runId, stepId, agent, item?, kind: "agent" | "extension" | "fork" | "code",
   question, options?, multiSelect?, allowCustom?, canDecide?, timeoutS?, default? }
 // flow:answer
 { question_id, runId, stepId, agent, kind, via: "reply" | "timeout" | "cancel" }

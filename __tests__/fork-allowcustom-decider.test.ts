@@ -48,16 +48,16 @@ describe("fork allowCustom: validator", () => {
 
 describe("fork allowCustom: runtime", () => {
   const md = (n: string) => `---\nname: ${n}\ndescription: d\nmodel: faux/faux-1\ntools: read\n---\n\nx \${{task}}\n`;
-  it("flow decision_agent: routes an Other answer and offers auto-decide", async () => {
+  it("flow decision_agent: routes the parent's free text and offers delegation", async () => {
     const extras: any[] = [];
     const r = await runFaux({
       flow: parseFlowYamlString(flow("decision_agent: judge\n"), "<t>"),
       agents: ["w", "judge"].map((n) => parseAgentString(md(n), "<t>")),
-      isAutonomous: () => false,
-      askUser: async (_q: string, _t: string, _o: string[], extra: any) => { extras.push(extra); return { answer: "__custom_decide__", notes: "the second one" }; },
+
+      parent: (q: any) => { extras.push(q); return { answer: "the second one" }; },
       responder: (t: string) => /second one/.test(t) ? scriptFinish({ status: "complete", summary: "b", branch: "b" }) : scriptFinish({ status: "complete", summary: "ok" }),
     } as any);
-    expect(extras[0].hasAutoAgent).toBe(true);
+    expect(extras[0].canDecide).toBe(true);
     expect(r.results.sb?.status).toBe("complete");
   });
 });
