@@ -5,7 +5,7 @@
  * teaches run context and parent asks".
  */
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseFlowYamlString } from "../extensions/flow-engine/flow-parser-yaml.js";
 
@@ -52,7 +52,9 @@ describe("manage-flows skill", () => {
     expect(readFileSync(join(__dirname, "fixtures", "skill-example", "flow.yaml"), "utf8")).toBe(`${yaml}\n`);
   });
 
-  it("the repo-local copy matches the shipped skill", () => {
-    expect(readFileSync(join(root, ".pi", "skills", "manage-flows", "SKILL.md"), "utf8")).toBe(skill);
+  // `.pi/` is gitignored: the repo-local copy exists only on dev machines.
+  const localCopy = join(root, ".pi", "skills", "manage-flows", "SKILL.md");
+  it.skipIf(!existsSync(localCopy))("the repo-local copy matches the shipped skill", () => {
+    expect(readFileSync(localCopy, "utf8")).toBe(skill);
   });
 });
