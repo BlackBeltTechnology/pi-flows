@@ -138,10 +138,8 @@ describe("e2e realistic 7: release with an autonomous go/no-go fork", () => {
       agentMd("announcer"),
     ], { "run-tests": RUN_TESTS_TS });
     const o = observe();
-    let asked = 0;
     const result = await runFaux({
-      flow, agents, task: "pi-flows", isAutonomous: () => true,
-      askUser: async () => { asked++; return { answer: "hold" }; },
+      flow, agents, task: "pi-flows",
       responder: task((t) => {
         if (t.startsWith("CHANGELOG")) { o.record("changelog", t); return ok("changelog drafted", { version, notes: "faster fan-in; new release flow" }); }
         if (t.startsWith("GO-NO-GO")) { o.record("captain", t); return ok("decided", { branch: /passed=true/.test(t) ? "ship" : "hold" }); }
@@ -152,10 +150,10 @@ describe("e2e realistic 7: release with an autonomous go/no-go fork", () => {
       }),
       onAgentStarted: o.onAgentStarted, onAgentComplete: o.onAgentComplete, onDecision: o.onDecision,
     });
-    return { result, o, asked: () => asked };
+    return { result, o, asked: () => result.questions.length };
   };
 
-  it("green tests: the captain ships and the tag is announced; the user is never asked", async () => {
+  it("green tests: the captain ships and the tag is announced; the parent is never asked", async () => {
     const { result, o, asked } = await run("1.4.0");
     expect(result.status, result.lastResult.result.summary).toBe("success");
     expect(asked()).toBe(0);

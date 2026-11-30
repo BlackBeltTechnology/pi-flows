@@ -3,10 +3,12 @@
 ## Purpose
 
 pi-flows durably records the flow-run lifecycle event stream into the active pi session via `pi.appendEntry`, opening pi's `hasAssistant` flush gate with a non-empty assistant marker at flow start so the session JSONL exists for the whole run. This lets flow runs survive reload/resume and replay on the dashboard, while persistence remains additive to the existing live event-forwarding path.
+
 ## Requirements
+
 ### Requirement: Flow lifecycle events are durably recorded in the pi session
 
-pi-flows SHALL persist every emitted flow-run lifecycle event — the events raised by the `EventEmitObserver` (`flow:flow-started`, `flow:agent-started`, `flow:agent-complete`, `flow:assistant-text`, `flow:thinking-text`, `flow:subagent-tool-call`, `flow:subagent-tool-result`, `flow:auto-decision`, `flow:loop-iteration`, `flow:agent-error`, `flow:complete`) — into the active pi session by calling `pi.appendEntry` with a stable `customType` of `flow-event`. Persistence SHALL be additive: it MUST NOT replace, delay, or alter the existing live `pi.events.emit` forwarding path. The recorded entry SHALL be derived from the same payload object used for the live emission so the persisted and forwarded data cannot diverge.
+pi-flows SHALL persist every emitted flow-run lifecycle event — the events raised by the `EventEmitObserver` (`flow:flow-started`, `flow:agent-started`, `flow:agent-complete`, `flow:assistant-text`, `flow:thinking-text`, `flow:subagent-tool-call`, `flow:subagent-tool-result`, `flow:auto-decision`, `flow:loop-iteration`, `flow:agent-error`, `flow:question`, `flow:answer`, `flow:complete`) — into the active pi session by calling `pi.appendEntry` with a stable `customType` of `flow-event`. Persistence SHALL be additive: it MUST NOT replace, delay, or alter the existing live `pi.events.emit` forwarding path. The recorded entry SHALL be derived from the same payload object used for the live emission so the persisted and forwarded data cannot diverge.
 
 Architect lifecycle events (`flow:architect-*`) are a separate lifecycle (no `flowRunId`, emitted from scattered `flow-workspace` sites) and are OUT OF SCOPE for this capability; the persistence helper SHALL be reusable so architect-event persistence can be added by a follow-up change.
 
@@ -23,6 +25,11 @@ The persisted entry's `data` SHALL be a `custom` entry (not in LLM context, not 
 - **WHEN** a `flow-event` entry is appended
 - **THEN** the entry SHALL be a `type: "custom"` session entry (via `pi.appendEntry`)
 - **AND** it SHALL NOT be emitted as a displayed `custom_message` and SHALL NOT participate in the model's context window
+
+#### Scenario: Question events are persisted in order
+
+- **WHEN** a parent-attached run opens a question and the parent answers it
+- **THEN** pi-flows SHALL persist the `flow:question` and `flow:answer` events through the same persister, with sequence numbers in emission order, before the run's `flow:complete`
 
 ### Requirement: Persisted flow event record carries the cross-repo contract fields
 
@@ -96,6 +103,8 @@ Rationale: a session with a user message is interactive/managed — a real assis
 
 The "no user message" predicate is the correct partition: a headless flow-only session (automation launch, no user prompt) has no user message and no assistant message, so the marker is both needed (to open the gate) and safe (appended at the session root, never mid-tool-call); the START marker creates an assistant message but NOT a user message, so the completion marker still fires in a headless run. An empirical scan of 1021 local sessions found zero cases of a marker required to open the gate while a user message was already present, so the guard has no regression set. The earlier "unguarded" allowance was verified only against marker-before-user-turn and leading/consecutive markers; it did not cover the `tool_use`→`tool_result` interleave, which this guard fixes.
 
+**Turn guard (parent-attached runs).** pi-flows SHALL NOT append a lifecycle marker while a model turn of the parent session is in progress (the session is not idle), because that turn may hold an unresolved `tool_use` (e.g. `flow_control wait`). A marker that is due during a turn SHALL be appended when that turn ends, still subject to the user-message guard; it SHALL NOT be dropped.
+
 This guard SUPERSEDES the prior "No first-message-role guard and no alternation guard are required" allowance and the instruction to "NOT rely on ... the absence of a preceding user message." The non-empty text block remains the universally safe marker shape; the presence of a user message now gates whether the marker is appended at all.
 
 #### Scenario: Non-empty marker opens the gate and flushes to disk (headless flow)
@@ -131,6 +140,11 @@ This guard SUPERSEDES the prior "No first-message-role guard and no alternation 
 
 - **WHEN** flow events are emitted and the dashboard reconnects while pi is alive (reads `getBranch()`/`getEntries()`)
 - **THEN** all `flow-event` entries SHALL be visible regardless of disk-flush state, because entries are held in memory before the gate
+
+#### Scenario: Completion marker deferred past a parent turn
+
+- **WHEN** a parent-attached run in a session with no user message completes while a push-started parent turn is in progress
+- **THEN** pi-flows SHALL append the completion marker after that turn ends, never between an assistant `tool_use` and its `tool_result`
 
 ### Requirement: Persist into the session JSONL, never a side channel
 
@@ -189,4 +203,3 @@ The `flow-event` records persisted for `flow_agent_started` / `flow_agent_comple
 
 - **WHEN** a replayed `code` node's `flow_assistant_text` records are re-forwarded after its `flow_agent_started` record carrying `nodeKind: "code"`
 - **THEN** those text entries SHALL render as program logs under the reconstructed code card, distinguishable from an agent's assistant text
-

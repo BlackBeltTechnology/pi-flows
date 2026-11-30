@@ -48,6 +48,7 @@ All faux-provider knowledge is confined to `faux-harness.ts`. Suites speak only 
 | `scriptToolThenFinish` | `(toolName, toolArgs, finishArgs: FinishArgs, finishToolName = "finish")` | a two-turn sequence: tool call, then finish |
 | `scriptError` | `(message: string)` | a provider-level error response (`stopReason: "error"`) — drives soft-fail routing |
 | `scriptSlowText` | `(text: string)` | a long text block that streams slowly (for abort-mid-stream tests) |
+| `scriptAskParent` | `(args: { question, options?, multiSelect?, allowCustom?, timeout_s?, default?, context? })` | a turn calling `ask_parent` — needs a parent-attached run (pass `parent`); read the answer in the next turn through the responder's `context` argument |
 
 ### Helpers
 
@@ -100,17 +101,45 @@ The returned `finishToolName` is always `finish`, the tool name the agent uses t
 ### `runFaux` — multi-agent DAG
 
 ```ts
-runFaux(options: RunFauxOptions): Promise<FlowResult>
+runFaux(options: RunFauxOptions): Promise<FauxRunResult>
 ```
 
 Runs the real `runFlow` DAG executor. One faux api/model backs every agent; a **responder** selects each turn's response by inspecting the dispatched task (never queue order).
 
-`RunFauxOptions`: `flow`, `agents`, `responder: (taskText, model) => FauxResponseStep`, `cwd?`, `maxTurns?` (default 24, covers retries), `signal?`.
+`RunFauxOptions`: `flow`, `agents`, `responder: (taskText, model, context?) => FauxResponseStep`, `cwd?`, `maxTurns?` (default 24, covers retries), `signal?`, plus:
+
+| Field | Type | Notes |
+|---|---|---|
+| `parent` | `FauxParent` | scripted parent session (see [The faux parent](#the-faux-parent)). Set → the run is parent-attached; unset → detached |
+| `onContextWrite` | `(stepId, key, value) => void` | observe applied run-context writes |
+| `contextValueMaxBytes` | `number` | `flows.contextValueMaxBytes` for the run (default 65536) |
+| `questionContextMaxBytes` | `number` | `flows.questionContextMaxBytes` for the run (default 8192) |
+
+The responder's third argument `context` is the provider context of the turn (its `messages`). After a `scriptAskParent` turn, the next turn sees the `ask_parent` result as the last message:
+
+```ts
+responder: (taskText, model, context) => {
+  const last = context?.messages?.at(-1);
+  return last?.role === "toolResult"
+    ? scriptFinish({ status: "complete", summary: "asked" })
+    : scriptAskParent({ question: "Rename the file?", options: ["yes", "no"], context: { file: "src/a.ts" } });
+}
+```
+
+Both runners return a `FauxRunResult` — the `FlowResult` plus what the run asked, told and wrote:
+
+```ts
+type FauxRunResult = FlowResult & {
+  questions: FauxQuestion[];                  // every question, with its context block and `closed`
+  tells:     { stepId: string; text: string }[];  // ctx.parent.tell messages from code nodes
+  context:   Record<string, unknown>;         // final run context (declared keys + `changes` once recorded)
+};
+```
 
 ### `runFauxFlow` — full integration
 
 ```ts
-runFauxFlow(options: RunFauxFlowOptions): Promise<FlowResult>
+runFauxFlow(options: RunFauxFlowOptions): Promise<FauxRunResult>
 ```
 
 Extends `runFaux` for large DAGs that mix agents with code nodes, forks, and loops. Adds:
@@ -118,9 +147,36 @@ Extends `runFaux` for large DAGs that mix agents with code nodes, forks, and loo
 | Field | Type | Notes |
 |---|---|---|
 | `codeHandlers` | `Record<stepId, string>` | source for `code` / `code-decision` steps; each is written to a temp `.mjs` file and wired into the step's `target:`. Source must `export default async function handler(input, ctx)` |
-| `forkAnswers` | `Record<forkStepId, string>` | answers for interactive `fork` steps |
 | `onAgentStarted` / `onAgentComplete` | callbacks | observe step lifecycle (e.g. tally loop re-entries) |
-| `responder`, `maxTurns` | inherited | `maxTurns` default here is 48 |
+| `responder`, `parent`, `maxTurns`, … | inherited | `maxTurns` default here is 48 |
+
+### The faux parent
+
+```ts
+type FauxParent = (q: FauxQuestion) => FauxParentReply | Promise<FauxParentReply>;
+
+type FauxParentReply =
+  | { answer: string | string[]; notes?: string }   // reply
+  | { decide: true; notes?: string }                // delegate a fork to its decider
+  | "timeout"                                       // close as timed out, with its default — no real waiting
+  | "cancel"                                        // close as cancelled
+  | undefined;                                      // leave the question open
+
+type FauxQuestion = OpenQuestion & { closed?: QuestionResult };
+```
+
+The parent is called once per opened question — from forks, `ask_parent`, extension prompts and code nodes' `ctx.parent.ask`. A `FauxQuestion` is the open question (`question_id`, `runId`, `stepId`, `agent`, `item?`, `kind`, `question`, `options?`, `multiSelect?`, `allowCustom?`, `canDecide?`, `timeoutS?`, `default?`, `context?`) plus `closed?`, how it closed. With `parent` the run is parent-attached; without it the run is detached, so forks use their [fallback](flows.md#fork-fallback) (`ask_default` → decider → error) and code-node asks resolve `no-parent`.
+
+> **Breaking: `isAutonomous`, `askUser` and `forkAnswers` are removed.** Script forks through `parent` instead:
+>
+> ```ts
+> // before
+> forkAnswers: { ship: "yes" }
+> // after
+> parent: (q) => (q.stepId === "ship" ? { answer: "yes" } : undefined)
+> ```
+>
+> A test that relied on a detached fork taking its first option must now declare `ask_default` or a decider on the fork, or pass `parent`.
 
 ## Testing production wiring
 
@@ -233,6 +289,79 @@ describe("faux runFlow — multi-step output wiring", () => {
 
 The full-integration pattern (fan-in, code nodes, code-decision routing, and a verify loop) lives in [`__tests__/faux-flow-integration.test.ts`](../__tests__/faux-flow-integration.test.ts).
 
+## Testing your flows
+
+A full test of a flow with a run-context write and a fork, answered by a scripted parent. It asserts the branch taken, the question's context block and the final run context.
+
+```ts
+import { describe, it, expect } from "vitest";
+import { runFaux, makeAgent, scriptFinish, parseFlowYamlString } from "@blackbelt-technology/pi-flows/testing";
+
+const flow = parseFlowYamlString(`name: ship
+description: Review, then ask whether to ship
+context:
+  - name: ticket
+steps:
+  - id: review
+    type: agent
+    agent: worker
+    task: "REVIEW \${{task}}"
+    writes_context: [ticket]
+  - id: ship
+    type: fork
+    blockedBy: [review]
+    question: "Ship \${{context.ticket}}?"
+    options: [yes, no]
+    branches:
+      yes: deploy
+      no: hold
+  - id: deploy
+    type: agent
+    agent: worker
+    task: "DEPLOY \${{context.ticket}}"
+  - id: hold
+    type: agent
+    agent: worker
+    task: "HOLD"
+`, "<test>");
+
+describe("ship flow", () => {
+  it("asks the parent with the review in context and takes the chosen branch", async () => {
+    const run = await runFaux({
+      flow,
+      agents: [makeAgent({ name: "worker", model: "faux/faux-1" })],
+      responder: (taskText) =>
+        /REVIEW/.test(taskText)
+          ? scriptFinish({ status: "complete", summary: "2 findings", context: { ticket: "ABC-1" } })
+          : scriptFinish({ status: "complete", summary: taskText }),
+      parent: (q) => (q.stepId === "ship" ? { answer: "yes", notes: "looks fine" } : undefined),
+    });
+
+    // The branch the parent chose ran; the other was skipped.
+    expect(run.forks.ship.answer).toBe("yes");
+    expect(run.results.deploy.summary).toContain("DEPLOY ABC-1");
+    expect(run.results.hold.status).toBe("skipped");
+
+    // The question carried the context block.
+    expect(run.questions).toHaveLength(1);
+    expect(run.questions[0].question).toBe("Ship ABC-1?");
+    expect(run.questions[0].context).toMatchObject({
+      flow: "ship",
+      step: "ship",
+      values: { ticket: "ABC-1" },
+      upstream: { review: "2 findings" },
+    });
+    expect(run.questions[0].closed).toMatchObject({ via: "reply", answer: "yes" });
+
+    // The final run context.
+    expect(run.context.ticket).toBe("ABC-1");
+    expect(run.context.changes ?? []).toEqual([]);   // no edit/write tool calls
+  });
+});
+```
+
+In-repo suites import the same names from `./faux-harness.js`.
+
 ## Robust Loop Assertions
 
 The `${{loop.<id>.iteration}}` counter timing is an **engine-internal detail**. Assert *invariants*, not exact counts:
@@ -261,7 +390,8 @@ the in-repo [`__tests__/faux-harness.ts`](../__tests__/faux-harness.ts) is now a
 So in-repo suites keep importing from `./faux-harness.js`, while downstream consumers import from
 `@blackbelt-technology/pi-flows/testing`. The public surface intentionally re-exports the faux
 runners (`runFauxFlow`, `spawnFaux`, `runFaux`), the scripting verbs (`scriptFinish`,
-`scriptToolThenFinish`, `scriptError`, `scriptSlowText`), and the helpers (`makeAgent`,
+`scriptToolThenFinish`, `scriptAskParent`, `scriptError`, `scriptSlowText`), the faux-parent types
+(`FauxParent`, `FauxParentReply`, `FauxQuestion`, `FauxTell`, `FauxRunResult`), and the helpers (`makeAgent`,
 `lastUserText`, `parseFlowYamlString`) — it does **not** export the engine entrypoints
 `runFlow` / `spawnAgent`, which the faux runners wrap.
 

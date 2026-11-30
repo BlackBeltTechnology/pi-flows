@@ -157,7 +157,7 @@ describe("FlowManager forwards nodeKind through the fan-out", () => {
       getSessionManager: () => undefined,
       getExtraAgentExtensions: () => [],
       getExtensionTools: () => [],
-      isAutonomous: () => false,
+
       getSkill: () => undefined,
     } as any;
   }

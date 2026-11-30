@@ -39,7 +39,7 @@ describe("decision agent sees state and branch means", () => {
     const agents = ["worker", "judge"].map((n) => parseAgentString(agentMd(n), "<t>"));
     let gatePrompt = "";
     const result = await runFaux({
-      flow, agents, isAutonomous: () => true,
+      flow, agents,
       responder: (t) => {
         if (/GATE/.test(t)) { gatePrompt = t; return scriptFinish({ status: "complete", summary: "ok", branch: "done" }); }
         if (/WORK/.test(t)) return scriptFinish({ status: "complete", summary: "REVIEW-TEXT-42 no issues" });
@@ -64,7 +64,7 @@ describe("decision agent sees state and branch means", () => {
     const agents = ["worker", "judge"].map((n) => parseAgentString(agentMd(n), "<t>"));
     let gatePrompt = "";
     await runFaux({
-      flow, agents, isAutonomous: () => true,
+      flow, agents,
       responder: (t) => {
         if (/GATE/.test(t)) { gatePrompt = t; return scriptFinish({ status: "complete", summary: "ok", branch: "done" }); }
         return scriptFinish({ status: "complete", summary: "x" });

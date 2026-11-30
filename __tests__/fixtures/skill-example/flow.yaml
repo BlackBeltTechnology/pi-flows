@@ -1,0 +1,29 @@
+name: review-ship
+description: review, then the parent decides to fix or ship
+context:
+  - name: ticket
+steps:
+  - id: review
+    type: agent
+    agent: reviewer
+    task: Review ${{task}}
+    writes_context: [ticket]
+  - id: decide
+    type: fork
+    blockedBy: [review]
+    question: "Review of ticket ${{context.ticket}}: fix or ship?"
+    options: [fix, ship]
+    ask_default: fix
+    ask_context:
+      finding: ${{result.review.summary}}
+    branches:
+      fix: fix
+      ship: ship
+  - id: fix
+    type: agent
+    agent: fixer
+    task: Fix ${{task}} (ticket ${{context.ticket}})
+  - id: ship
+    type: agent
+    agent: shipper
+    task: Ship ${{task}}

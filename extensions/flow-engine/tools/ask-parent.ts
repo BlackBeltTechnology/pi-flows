@@ -5,9 +5,24 @@ import type { ItemRef } from "../types.js";
 export const ASK_PARENT_TOOL_NAME = "ask_parent";
 const MAX_TIMEOUT_S = 86400;
 
+/**
+ * `## Asking the parent` prompt texts: every agent / agent-decision step
+ * states whether it can ask (change: flow-context-and-parent-asks).
+ */
+export const ASK_PROMPT_CAN =
+  "You can ask the parent session (the orchestrating model) with the `ask_parent` tool. " +
+  "Ask only when you are blocked on a decision you cannot make from your task and the context you were given. " +
+  "The call waits for the answer, up to a timeout; if nobody answers you get a default or a note to decide yourself. " +
+  "Put the facts the parent needs to decide in `context` (it does not see your work).";
+
+export const ASK_PROMPT_CANNOT =
+  "You cannot ask anyone: there is no parent to answer during this step. " +
+  "When something is unclear, decide yourself and state each assumption in your result.";
+
 /** Text an agent gets when its question timed out without a `default`. */
-export function noAnswerText(timeoutS: number): string {
-  return `The parent did not answer within ${timeoutS}s. Decide yourself, state your assumption in your result, and continue.`;
+export function noAnswerText(timeoutS?: number): string {
+  const within = timeoutS ? ` within ${timeoutS}s` : " in time";
+  return `The parent did not answer${within}. Decide yourself, state your assumption in your result, and continue.`;
 }
 
 type Ask = (spec: QuestionSpec, signal?: AbortSignal) => Promise<QuestionResult>;
@@ -54,6 +69,9 @@ export function makeAskParentTool(ask: Ask, where: { stepId: string; agent: stri
       allowCustom: Type.Optional(Type.Boolean({ description: "Allow a free-text answer besides the options" })),
       timeout_s: Type.Optional(Type.Number({ description: "Seconds to wait before returning `default` (1-86400)" })),
       default: Type.Optional(Type.String({ description: "Returned on timeout (requires timeout_s)" })),
+      context: Type.Optional(Type.Record(Type.String(), Type.Unknown(), {
+        description: "Facts the parent needs to decide (it does not see your work), e.g. { file, finding }",
+      })),
     }),
     execute: async (_toolCallId: string, params: any, signal?: AbortSignal) => {
       const problem = askParentArgsProblem(params ?? {});
@@ -67,6 +85,7 @@ export function makeAskParentTool(ask: Ask, where: { stepId: string; agent: stri
         ...(params.allowCustom ? { allowCustom: true } : {}),
         ...(params.timeout_s ? { timeoutS: params.timeout_s } : {}),
         ...(params.default !== undefined ? { default: params.default } : {}),
+        ...(params.context && typeof params.context === "object" && !Array.isArray(params.context) ? { payload: params.context } : {}),
       }, signal);
       if (r.via === "cancel") return err("ask_parent: the question was closed (the run or step stopped).");
       if (r.via === "timeout") {

@@ -90,4 +90,6 @@ export interface FlowObserver {
   onQuestion?(question: OpenQuestion): void;
   /** A question closed: answered, timed out or cancelled. */
   onAnswer?(question: OpenQuestion, via: CloseVia): void;
+  /** A completed step's run-context write was applied (change: flow-context-and-parent-asks). */
+  onContextWrite?(stepId: string, key: string, value: unknown): void;
 }

@@ -22,7 +22,7 @@ const put = (base: string, sub: string[], flows: unknown) => {
 
 describe("readFlowsSettings", () => {
   it("defaults: modelFallback session, no decisionAgent", () => {
-    expect(readFlowsSettings(proj, { home })).toEqual({ modelFallback: "session", decisionAgent: undefined, warnings: [] });
+    expect(readFlowsSettings(proj, { home })).toEqual({ modelFallback: "session", decisionAgent: undefined, askTimeoutS: 3600, contextValueMaxBytes: 65536, questionContextMaxBytes: 8192, warnings: [] });
   });
 
   it("project overrides global", () => {

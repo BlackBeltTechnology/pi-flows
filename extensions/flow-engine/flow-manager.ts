@@ -11,6 +11,7 @@ import type { ParentModelSnapshot } from "./model-roles.js";
 import type { FlowIOAdapter, FlowObserver } from "./flow-io.js";
 import type { ExtensionAPI, Skill } from "@earendil-works/pi-coding-agent";
 import { FlowMailbox } from "./flow-mailbox.js";
+import { DEFAULT_ASK_TIMEOUT_S } from "./flows-settings.js";
 
 
 // ---- Configuration (non-TUI deps) -----------------------------------------
@@ -26,14 +27,13 @@ export interface FlowManagerConfig {
   /** Session model snapshot for the fallback chain (undefined when none captured). */
   getParentModel?: () => ParentModelSnapshot | undefined;
   /** `flows.modelFallback` / `flows.decisionAgent`, read once at flow start. */
-  getFlowsSettings?: () => { modelFallback: "session" | "error"; decisionAgent?: string; decider?: DeciderSpec };
+  getFlowsSettings?: () => { modelFallback: "session" | "error"; decisionAgent?: string; decider?: DeciderSpec; askTimeoutS?: number; contextValueMaxBytes?: number; questionContextMaxBytes?: number };
   /** pi's project-trust decision (gates project-level System One config). */
   isProjectTrusted?: () => boolean;
   getSessionManager: () => any;
   getExtraAgentExtensions: () => any[];
   getExtensionTools: () => any[];
   getSkill: (name: string) => Skill | undefined;
-  isAutonomous: () => boolean;
 }
 
 // ---- Flow Manager ----------------------------------------------------------
@@ -49,6 +49,8 @@ export class FlowManager {
 
   /** Questions of parent-attached runs (change: add-flow-parent-mailbox). */
   readonly mailbox: FlowMailbox;
+  /** `flows.askTimeoutS` frozen at run start (change: flow-context-and-parent-asks). */
+  private askTimeoutS = DEFAULT_ASK_TIMEOUT_S;
 
   constructor(
     private config: FlowManagerConfig,
@@ -64,7 +66,7 @@ export class FlowManager {
           { deliverAs: "followUp", triggerTurn: true },
         );
       },
-    });
+    }, undefined, { defaultTimeoutS: () => this.askTimeoutS });
   }
 
   get isRunning(): boolean {
@@ -141,6 +143,7 @@ export class FlowManager {
       // Snapshot the session model + settings now; frozen for the whole run.
       const parentModel = config.getParentModel?.();
       const flowsSettings = config.getFlowsSettings?.();
+      this.askTimeoutS = flowsSettings?.askTimeoutS ?? DEFAULT_ASK_TIMEOUT_S;
 
       // Dynamic import to avoid circular deps
       const { runFlow: runFlowFn } = await import("./flow-execution.js");
@@ -161,9 +164,13 @@ export class FlowManager {
       extraAgentExtensions: config.getExtraAgentExtensions(),
       extraCustomTools: config.getExtensionTools(),
       signal: abortController.signal,
-      isAutonomous: () => config.isAutonomous(),
       onAutoDecision: (forkId, agentName, chosenBranch, targetStepId, detail) => {
         for (const obs of observers) obs.onAutoDecision?.(forkId, agentName, chosenBranch, targetStepId, detail);
+      },
+      contextValueMaxBytes: flowsSettings?.contextValueMaxBytes,
+      questionContextMaxBytes: flowsSettings?.questionContextMaxBytes,
+      onContextWrite: (stepId, key, value) => {
+        for (const obs of observers) obs.onContextWrite?.(stepId, key, value);
       },
       onDecision: (event) => {
         for (const obs of observers) obs.onDecision?.(event);
@@ -174,7 +181,13 @@ export class FlowManager {
       pi: config.getPi(),
       getAgent: (agentName) => config.getAgents().get(agentName),
       getSkill: (skillName) => config.getSkill(skillName),
-      ...(attached ? { parent: { runId, ask: (spec, signal) => mailbox.ask(runId, spec, signal) } } : {}),
+      ...(attached ? {
+        parent: {
+          runId,
+          ask: (spec, signal) => mailbox.ask(runId, spec, signal),
+          tell: (stepId: string, text: string) => mailbox.tell(runId, stepId, text),
+        },
+      } : {}),
       askUser: async (question, type, askOptions, extra) => {
         const signal = extra?.signal
           ? AbortSignal.any([extra.signal, abortController.signal])

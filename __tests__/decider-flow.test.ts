@@ -125,34 +125,34 @@ describe("decider wiring: agent-decision", () => {
 describe("decider wiring: fork", () => {
   it("autonomous fork: classifier routes", async () => {
     const { r, events } = await run(forkFlow({ decider: { entries: ["system-one"] } }), {
-      isAutonomous: () => true, entryOverrides: { "system-one": cls("no", 0.9) },
+      entryOverrides: { "system-one": cls("no", 0.9) },
     });
     expect(ran(r, "fixer")).toBe(true);
     expect(events[0]).toMatchObject({ stepId: "fk", routedBy: "system-one", label: "no" });
   });
 
   it("autonomous fork exhausted → step fails", async () => {
-    const { r } = await run(forkFlow(), { isAutonomous: () => true, branch: undefined });
+    const { r } = await run(forkFlow(), { branch: undefined });
     expect(r.status).toBe("error");
     expect(ran(r, "finish")).toBe(false);
   });
 
-  it("interactive 'Other' exhausted → user is asked again", async () => {
+  it("parent free text, chain exhausted → the parent is asked again", async () => {
     const asked: string[] = [];
-    const answers = ["__custom_decide__", "yes"];
+    const answers = ["ship it anyway", "yes"];
     const { r } = await run(forkFlow({ decider: { entries: ["system-one"] } }), {
       entryOverrides: { "system-one": async () => ({ ok: false, outcome: "no-backend" }) as EntryResult },
-      askUser: async (q: string) => { asked.push(q); const a = answers.shift() ?? "yes"; return { answer: a, notes: "ship it anyway" }; },
+      parent: (q: { question: string }) => { asked.push(q.question); return { answer: answers.shift() ?? "yes" }; },
     });
     expect(asked.length).toBe(2);
     expect(ran(r, "finish")).toBe(true);
   });
 
-  it("'Other' state carries question and userText", async () => {
+  it("parent free text: state carries question and userText", async () => {
     const calls: string[] = [];
     await run(forkFlow({ decider: { entries: ["system-one"] } }), {
       entryOverrides: { "system-one": cls("yes", 0.9, calls) },
-      askUser: async () => ({ answer: "__custom_decide__", notes: "ship it anyway" }),
+      parent: () => ({ answer: "ship it anyway" }),
     });
     const q = JSON.parse(calls[0]);
     expect(q.state).toMatchObject({ question: "Ship?", userText: "ship it anyway" });

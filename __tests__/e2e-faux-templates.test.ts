@@ -506,7 +506,7 @@ steps:
   };
 
   it("iteration/max in the body, the decision task and the decision state agree pass by pass", async () => {
-    const { result, all } = await run(AGENT_LOOP, responder(3), { isAutonomous: () => true });
+    const { result, all } = await run(AGENT_LOOP, responder(3));
     expect(result.status).toBe("success");
     expect(all("DRAFT").map((t) => /DRAFT pass (\d+ of \d+)/.exec(t)![1])).toEqual(["1 of 2", "2 of 2", "3 of 2"]);
     const gates = all("GATE pass");
@@ -521,7 +521,7 @@ steps:
   });
 
   it("a result referenced after the loop reflects the LAST iteration (summary, fullOutput, typed outputs)", async () => {
-    const { result, task } = await run(AGENT_LOOP, responder(2), { isAutonomous: () => true });
+    const { result, task } = await run(AGENT_LOOP, responder(2));
     expect(result.status).toBe("success");
     expect(task("PUBLISH")).toContain("PUBLISH title=[Title v2] sum=[draft 2] full=[prose v2] count=[20] gate=[judged 2]");
     expect(result.results.draft.summary).toBe("draft 2");
@@ -645,11 +645,11 @@ ${extra}  - id: dep
     return ok("picked", { branch: "hold" });
   };
 
-  it("an interactive fork asks the expanded question", async () => {
+  it("a fork asks the parent the expanded question", async () => {
     const asked: string[] = [];
     const { result } = await run(FORK(), forkOn, {
-      task: "v2", flowInput: { env: "prod" }, isAutonomous: () => false,
-      askUser: async (q) => { asked.push(q); return { answer: "deploy" }; },
+      task: "v2", flowInput: { env: "prod" },
+      parent: (q) => { asked.push(q.question); return { answer: "deploy" }; },
     });
     expect(asked).toEqual(["Deploy 'Widget' for v2 to prod?"]);
     expect(result.results.dep.status).toBe("complete");
@@ -659,7 +659,7 @@ ${extra}  - id: dep
     const { result, task } = await run(
       FORK("    state:\n      title: \"${{result.p.title}}\"\n      env: \"${{flow.input.env}}\"\n").replace("description: fork question templates\n", "description: fork question templates\ndecision_agent: judge\n"),
       forkOn,
-      { task: "v2", flowInput: { env: "prod" }, isAutonomous: () => true },
+      { task: "v2", flowInput: { env: "prod" } },
     );
     expect(result.results.hold.status).toBe("complete");
     expect(result.results.dep.status).toBe("skipped");
@@ -673,7 +673,7 @@ ${extra}  - id: dep
     const { task } = await run(
       FORK("    task: \"FORKTASK pick for ${{result.p.title}} (${{task}})\"\n").replace("description: fork question templates\n", "description: fork question templates\ndecision_agent: judge\n"),
       (t) => (/FORKTASK/.test(t) ? ok("picked", { branch: "deploy" }) : forkOn(t)),
-      { task: "v2", flowInput: { env: "prod" }, isAutonomous: () => true },
+      { task: "v2", flowInput: { env: "prod" } },
     );
     const t = task("FORKTASK");
     expect(t).toContain("FORKTASK pick for Widget (v2)");

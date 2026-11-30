@@ -123,7 +123,7 @@ describe("e2e faux: decision agent selection chain", () => {
       flow, agents,
       responder: (t) => { if (/DECIDE|The user was asked/.test(t)) decisionTasks.push(t); return chainResponder(t); },
       decisionAgent: "settings-router", // lower priority than the flow's decision_agent
-      isAutonomous: () => true,
+
       onAgentStarted: o.onAgentStarted,
       onDecision: (e) => events.push(e),
     });
@@ -161,7 +161,8 @@ describe("e2e faux: decision agent selection chain", () => {
     const o = observe();
     const result = await runFaux({
       flow, agents, responder: chainResponder,
-      decisionAgent: "settings-router", isAutonomous: () => true, onAgentStarted: o.onAgentStarted,
+      // a fork needs a decider to decide without a parent (change: flow-context-and-parent-asks)
+      decisionAgent: "settings-router", decider: { entries: ["agent"] }, onAgentStarted: o.onAgentStarted,
     });
     expect(result.status).toBe("success");
     expect(result.results.ship.status).toBe("complete");
@@ -185,7 +186,8 @@ describe("e2e faux: decision agent selection chain", () => {
     const result = await runFaux({
       flow, agents,
       responder: (t, model) => { if (/DECIDE|The user was asked/.test(t)) served.push(model?.id); return chainResponder(t); },
-      isAutonomous: () => true, onAgentStarted: o.onAgentStarted,
+      decider: { entries: ["agent"] }, // a fork needs a decider to decide without a parent
+      onAgentStarted: o.onAgentStarted,
     });
     expect(result.status).toBe("success");
     expect(result.results.ship.status).toBe("complete");
@@ -422,18 +424,14 @@ const forkResponder = (t: string) => {
 };
 
 describe("e2e faux: forks", () => {
-  it("autonomous fork is decided by the flow decision_agent without asking the user", async () => {
+  it("a detached fork is decided by the flow decision_agent; no question opens", async () => {
     const { flow, agents } = author(FORK_FLOW("decision_agent: flow-router\n", ""), [agentMd("worker"), agentMd("flow-router")]);
     const o = observe();
-    let asked = 0;
-    const answers: unknown[] = [];
     const result = await runFaux({
       flow, agents, responder: forkResponder,
-      isAutonomous: () => true,
-      askUser: async (q) => { asked++; answers.push(q); return { answer: "Quick fix" }; },
       onAgentStarted: o.onAgentStarted,
     });
-    expect(asked).toBe(0);
+    expect(result.questions).toEqual([]);
     expect(result.status).toBe("success");
     expect(o.who("choose")).toEqual(["flow-router"]);
     expect(result.forks.choose.answer).toBe("Full refactor");
@@ -441,17 +439,16 @@ describe("e2e faux: forks", () => {
     expect(result.results.quick.status).toBe("skipped");
   });
 
-  it("interactive fork is answered by askUser; no decision agent runs", async () => {
+  it("an attached fork is answered by the parent; no decision agent runs", async () => {
     const { flow, agents } = author(FORK_FLOW("decision_agent: flow-router\n", ""), [agentMd("worker"), agentMd("flow-router")]);
     const o = observe();
-    const asked: Array<{ question: string; type: string; options?: string[] }> = [];
+    const asked: Array<{ question: string; kind: string; options?: string[] }> = [];
     const result = await runFaux({
       flow, agents, responder: forkResponder,
-      isAutonomous: () => false,
-      askUser: async (question, type, options) => { asked.push({ question, type, options }); return { answer: "Quick fix", notes: "keep it small" }; },
+      parent: (q) => { asked.push({ question: q.question, kind: q.kind, options: q.options }); return { answer: "Quick fix", notes: "keep it small" }; },
       onAgentStarted: o.onAgentStarted,
     });
-    expect(asked).toEqual([{ question: "Which approach? APPROACHQ", type: "select", options: ["Quick fix", "Full refactor"] }]);
+    expect(asked).toEqual([{ question: "Which approach? APPROACHQ", kind: "fork", options: ["Quick fix", "Full refactor"] }]);
     expect(result.status).toBe("success");
     expect(result.forks.choose).toEqual({ answer: "Quick fix", notes: "keep it small" });
     expect(result.results.quick.summary).toBe("QUICK done");
@@ -459,7 +456,7 @@ describe("e2e faux: forks", () => {
     expect(o.started.map((s) => s.name)).not.toContain("flow-router");
   });
 
-  it("\"Other\" free text on an interactive fork is mapped to a branch by the fork's decision agent", async () => {
+  it("the parent's free text on a fork is mapped to a branch by the fork's decision agent", async () => {
     const { flow, agents } = author(
       FORK_FLOW("decision_agent: flow-router\n", "    agent: fork-router\n", true),
       [agentMd("worker"), agentMd("flow-router"), agentMd("fork-router")],
@@ -469,11 +466,11 @@ describe("e2e faux: forks", () => {
     const result = await runFaux({
       flow, agents,
       responder: (t) => { if (/The user was asked/.test(t)) decisionTasks.push(t); return forkResponder(t); },
-      isAutonomous: () => false,
-      askUser: async (_q, _t, _o, extra) => {
-        expect(extra?.hasAutoAgent).toBe(true);
-        expect(extra?.allowCustom).toBe(true);
-        return { answer: "__custom_decide__", notes: "just a small hotfix please" };
+
+      parent: (q) => {
+        expect(q.canDecide).toBe(true);
+        expect(q.allowCustom).toBe(true);
+        return { answer: "just a small hotfix please" };
       },
       onAgentStarted: o.onAgentStarted,
     });
@@ -491,18 +488,18 @@ describe("e2e faux: forks", () => {
     expect(result.results.refactor.status).toBe("skipped");
   });
 
-  it("allowCustom with only a flow decision_agent: Other + Auto-decide are offered and the flow agent maps the text", async () => {
+  it("allowCustom with only a flow decision_agent: free text + delegation are offered and the flow agent maps the text", async () => {
     const { flow, agents } = author(FORK_FLOW("decision_agent: flow-router\n", "", true), [agentMd("worker"), agentMd("flow-router")]);
     const o = observe();
     const extras: any[] = [];
     const result = await runFaux({
       flow, agents, responder: forkResponder,
-      isAutonomous: () => false,
-      askUser: async (_q, _t, _o, extra) => { extras.push(extra); return { answer: "__custom_decide__", notes: "a tiny patch" }; },
+
+      parent: (q) => { extras.push(q); return { answer: "a tiny patch" }; },
       onAgentStarted: o.onAgentStarted,
     });
     expect(extras).toHaveLength(1);
-    expect(extras[0]).toMatchObject({ hasAutoAgent: true, allowCustom: true });
+    expect(extras[0]).toMatchObject({ canDecide: true, allowCustom: true });
     expect(result.status).toBe("success");
     expect(o.started.filter((s) => s.step === "choose").map((s) => s.name)).toContain("flow-router");
     expect(result.forks.choose).toEqual({ answer: "Quick fix", notes: "a tiny patch" });
@@ -521,13 +518,13 @@ describe("e2e faux: forks", () => {
     expect(withAgent.diagnostics.filter((d) => /allowCustom/.test(d.message))).toEqual([]);
   });
 
-  it("an autonomous fork whose decision agent finishes \"blocked\" (with a branch) fails instead of routing", async () => {
+  it("a detached fork whose decision agent finishes \"blocked\" (with a branch) fails instead of routing", async () => {
     const { flow, agents } = author(FORK_FLOW("decision_agent: flow-router\n", ""), [agentMd("worker"), agentMd("flow-router")]);
     const events: DecisionEvent[] = [];
     const result = await runFaux({
       flow, agents,
       responder: (t) => /The user was asked/.test(t) ? scriptFinish({ status: "blocked", summary: "unsure", branch: "Quick fix" }) : forkResponder(t),
-      isAutonomous: () => true,
+
       onDecision: (e) => events.push(e),
     });
     expect(result.status).toBe("error");
@@ -538,20 +535,20 @@ describe("e2e faux: forks", () => {
     expect(events[0].attempts[0].reason).toBe("the decision agent finished with status blocked");
   });
 
-  it("\"Other\" free text the decider cannot map re-asks the user instead of defaulting a branch", async () => {
+  it("free text the decider cannot map re-asks the parent instead of defaulting a branch", async () => {
     const { flow, agents } = author(
       FORK_FLOW("", "    agent: fork-router\n", true),
       [agentMd("worker"), agentMd("fork-router")],
     );
-    const replies = [{ answer: "__custom_decide__", notes: "???" }, { answer: "Full refactor" }];
+    const replies = [{ answer: "???" }, { answer: "Full refactor" }];
     let asked = 0;
     const result = await runFaux({
       flow, agents,
       responder: (t) => /The user was asked|You did not call/.test(t)
         ? scriptSlowText("no idea, sorry") // prose only: the decider yields no branch
         : forkResponder(t),
-      isAutonomous: () => false,
-      askUser: async () => replies[asked++],
+
+      parent: () => replies[asked++],
     });
     expect(asked).toBe(2);
     expect(result.status).toBe("success");

@@ -18,7 +18,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { CodeStep, CodeDecisionStep, FlowConfig, Diagnostic } from "./types.js";
+import type { CodeStep, CodeDecisionStep, ContextKeyDecl, FlowConfig, Diagnostic } from "./types.js";
 
 export interface GenerateResult {
   /** Absolute paths of the `.ts.default` templates written. */
@@ -38,8 +38,27 @@ function handlersDirFor(yamlPath: string): string {
   return dirname(yamlPath);
 }
 
-/** Render the `.ts.default` scaffold for a single code or code-decision node. */
-export function renderScaffold(step: CodeStep | CodeDecisionStep): string {
+const CONTEXT_TS_TYPES: Record<ContextKeyDecl["type"], string> = {
+  string: "string", number: "number", boolean: "boolean", object: "Record<string, unknown>", array: "unknown[]",
+};
+
+/** The commented `ctx.parent.ask` example (change: flow-context-and-parent-asks). */
+const ASK_EXAMPLE = `  // Ask the parent session (never rejects; a detached run resolves "no-parent" at once):
+  // const r = await ctx.parent.ask({ question: "Proceed?", options: ["yes", "no"], timeoutS: 300, default: "no", context: { /* facts */ } });
+  // switch (r.via) {
+  //   case "reply": /* r.answer */ break;
+  //   case "timeout": /* r.answer is the default, if any */ break;
+  //   case "cancel": /* run or step stopped */ break;
+  //   case "no-parent": /* nobody to ask: decide here */ break;
+  // }
+  // ctx.parent.tell("one-way note for the parent");`;
+
+/**
+ * Render the `.ts.default` scaffold for a single code or code-decision node.
+ * With the flow's declared `context` keys, `ctx.context` is typed: `get` by
+ * key, `set` only the node's `writes_context` keys with their declared types.
+ */
+export function renderScaffold(step: CodeStep | CodeDecisionStep, contextKeys: ContextKeyDecl[] = []): string {
   const inputKeys = Object.keys(step.inputs ?? {});
   const outputKeys = (step.outputs ?? []).map((o) => o.name);
   const isDecision = step.stepType === "code-decision";
@@ -68,14 +87,29 @@ export function renderScaffold(step: CodeStep | CodeDecisionStep): string {
     ? `{ branch: ${branchKeys.length ? `"${branchKeys[0]}"` : `""`}${dataBody ? `, ${dataBody}` : ""} }`
     : (outputKeys.length ? `{ ${dataBody} }` : "{}");
 
-  const typeBlock = isDecision ? `${branchType}\n${inputIface}\n${outputIface}` : `${inputIface}\n${outputIface}`;
+  let typeBlock = isDecision ? `${branchType}\n${inputIface}\n${outputIface}` : `${inputIface}\n${outputIface}`;
+  let ctxType = "CodeNodeContext";
+  if (contextKeys.length) {
+    const writable = contextKeys.filter((k) => (step.writes_context ?? []).includes(k.name)).map((k) => `"${k.name}"`);
+    typeBlock += `
+interface ContextValues { ${contextKeys.map((k) => `${k.name}: ${CONTEXT_TS_TYPES[k.type]}`).join("; ")} }
+type Writable = ${writable.length ? writable.join(" | ") : "never"};
+type Ctx = Omit<CodeNodeContext, "context"> & {
+  context: {
+    get<K extends keyof ContextValues>(key: K): ContextValues[K] | undefined;
+    set<K extends Writable>(key: K, value: ContextValues[K]): void;
+  };
+};`;
+    ctxType = "Ctx";
+  }
 
   return `import type { CodeNodeContext } from "@blackbelt-technology/pi-flows";
 
 ${typeBlock}
 
-export default async function (input: Input, ctx: CodeNodeContext): ${returnType} {
+export default async function (input: Input, ctx: ${ctxType}): ${returnType} {
   // TODO: implement code node "${step.id}"
+${ASK_EXAMPLE}
   return ${returnBody};
 }
 `;
@@ -97,7 +131,7 @@ export function generateCodeHandlers(flow: FlowConfig, yamlPath: string): Genera
 
     mkdirSync(dir, { recursive: true });
     const templatePath = join(dir, `${code.id}.ts.default`);
-    writeFileSync(templatePath, renderScaffold(code), "utf8");
+    writeFileSync(templatePath, renderScaffold(code, flow.context), "utf8");
     generated.push(templatePath);
 
     const realPath = join(dir, `${code.id}.ts`);

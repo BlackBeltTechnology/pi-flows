@@ -10,7 +10,7 @@
 
 import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { AccessRules, AgentOutput } from "./types.js";
+import type { AccessRules, AgentOutput, ContextKeyDecl } from "./types.js";
 
 export interface GuardOptions {
   allowedTools?: string[];
@@ -21,6 +21,8 @@ export interface GuardOptions {
   decisionMulti?: boolean;
   agentOutputs?: AgentOutput[];
   allowAskUser?: boolean;
+  /** Run-context keys the step may write: finish takes an optional `context` object (change: flow-context-and-parent-asks). */
+  contextKeys?: ContextKeyDecl[];
 }
 
 /**
@@ -143,6 +145,24 @@ export function createGuardExtension(options: GuardOptions): ExtensionFactory {
         } else {
           baseParams[output.name] = Type.Optional(Type.String(schemaOpts));
         }
+      }
+
+      if (options.contextKeys?.length) {
+        const props: Record<string, any> = {};
+        for (const k of options.contextKeys) {
+          const o = { description: k.description ?? `Run context: ${k.name}` };
+          props[k.name] = Type.Optional(
+            k.type === "number" ? Type.Union([Type.Number(), Type.String({ pattern: NUMERIC_PATTERN })], o)
+              : k.type === "boolean" ? Type.Union([Type.Boolean(), Type.String({ pattern: BOOLEAN_PATTERN })], o)
+              : k.type === "object" ? Type.Object({}, o)
+              : k.type === "array" ? Type.Array(Type.Unknown(), o)
+              : Type.String(o),
+          );
+        }
+        baseParams.context = Type.Optional(Type.Object(props, {
+          additionalProperties: false,
+          description: "Run-context values later steps read as defaults (only the keys you change).",
+        }));
       }
 
       pi.registerTool({

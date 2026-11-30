@@ -56,7 +56,7 @@ describe("flow:decision", () => {
       getFlowsSettings: () => ({ modelFallback: "session", decider: { entries: ["system-one"] } }),
       isProjectTrusted: () => true,
       getSessionManager: () => undefined, getExtraAgentExtensions: () => [], getExtensionTools: () => [],
-      getSkill: () => undefined, isAutonomous: () => false,
+      getSkill: () => undefined,
     };
     const io: any = { askUser: async () => ({ answer: "" }), notify: () => {} };
     const mgr = new FlowManager(cfg, io, [{ onDecision: (e: DecisionEvent) => seen.push(e) }]);

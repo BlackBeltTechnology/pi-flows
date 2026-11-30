@@ -1,5 +1,6 @@
 /**
- * End-to-end faux scenarios for `fork` steps — part 1: interactive prompts.
+ * End-to-end faux scenarios for `fork` steps — part 1: the parent answers
+ * (scripted faux parent; change: flow-context-and-parent-asks).
  * (docs/flows.md › Fork Step, Fork free text, Decider chain.)
  *
  * Flows/agents are authored as YAML/markdown, validated, parsed, then run on
@@ -8,20 +9,19 @@
  *
  * Fork context lands in the branch step's SYSTEM prompt (docs: "automatically
  * injected into the branch step's system prompt"), which runFaux's responder
- * does not see — `runSys` below is a runFaux twin whose responder also gets the
+ * does not see — `runSys` below wraps runFaux so the responder also gets the
  * system prompt.
  */
 import { describe, expect, it } from "vitest";
 import {
-  makeFauxRegistry, registerFauxOnRuntime, lastUserText,
-  runFaux, scriptFinish, scriptSlowText, type FauxResponseStep, type RunFauxOptions,
+  runFaux, scriptFinish, scriptSlowText,
+  type FauxQuestion, type FauxResponseStep, type FauxRunResult, type RunFauxOptions,
 } from "./faux-harness.js";
-import { runFlow } from "../extensions/flow-engine/flow-execution.js";
 import { parseFlowYamlString } from "../extensions/flow-engine/flow-parser-yaml.js";
 import { parseAgentString } from "../extensions/flow-engine/agent-parser.js";
 import { validateFlowContent } from "../extensions/flow-engine/tools/flow-validate.js";
 import { validateAgentContent } from "../extensions/flow-engine/tools/agent-validate.js";
-import type { DecisionEvent, FlowResult } from "../extensions/flow-engine/types.js";
+import type { DecisionEvent } from "../extensions/flow-engine/types.js";
 import type { ClassifierEntry, DecisionQuestion, EntryResult } from "../extensions/flow-engine/decider/types.js";
 
 const agentMd = (name: string) =>
@@ -48,17 +48,16 @@ const respond = (pick: (t: string) => string | undefined) => (t: string): FauxRe
   return b ? scriptFinish({ status: "complete", summary: "decided", branch: b }) : scriptSlowText("I would rather not choose.");
 };
 
-interface Ask { question: string; type: string; options?: string[]; extra: any }
-type Reply = { answer: string | string[]; notes?: string };
+type Reply = { answer: string | string[]; notes?: string } | { decide: true; notes?: string };
 
-/** Interactive stub: records every prompt, answers via `reply(question, callIndex)`. */
-function asker(reply: (q: string, n: number) => Reply) {
-  const asks: Ask[] = [];
+/** Scripted parent: records every fork question, answers via `reply(question, callIndex)`. */
+function asker(reply: (q: FauxQuestion, n: number) => Reply) {
+  const asks: FauxQuestion[] = [];
   return {
     asks,
-    askUser: async (question: string, type: string, options?: string[], extra?: any) => {
-      asks.push({ question, type, options, extra });
-      return reply(question, asks.length - 1) as { answer: string; notes?: string };
+    parent: (q: FauxQuestion) => {
+      asks.push(q);
+      return reply(q, asks.length - 1);
     },
   };
 }
@@ -68,34 +67,16 @@ const cls = (label: string, seen: DecisionQuestion[]): ClassifierEntry => async 
   return { ok: true, answer: { label, confidence: 0.99 } } as EntryResult;
 };
 
-/** runFaux twin whose responder also receives the agent's system prompt. */
+/** runFaux whose responder also receives the agent's system prompt. */
 async function runSys(
   o: Omit<RunFauxOptions, "responder"> & { responder: (task: string, system: string) => FauxResponseStep },
-): Promise<FlowResult> {
-  const { faux, runtime } = await registerFauxOnRuntime({ api: "faux", provider: "faux", models: [{ id: "faux-1" }] });
+): Promise<FauxRunResult> {
   // The agent's system prompt arrives as a `system` message whose text lives in `content` + `sections`.
   const systemText = (context: any): string => (context?.messages ?? [])
     .filter((m: any) => m.role === "system")
     .map((m: any) => [typeof m.content === "string" ? m.content : "", ...Object.values(m.sections ?? {})].join("\n"))
     .join("\n");
-  const factory = (context: any): any => o.responder(lastUserText(context), systemText(context));
-  faux.setResponses(Array.from({ length: o.maxTurns ?? 24 }, () => factory));
-  const registry = makeFauxRegistry(faux);
-  const byName = new Map(o.agents.map((a) => [a.name, a]));
-  try {
-    return await runFlow({
-      flow: o.flow, task: o.task ?? "flow task", cwd: process.cwd(),
-      modelRegistry: registry, modelRuntime: runtime,
-      pi: { events: { emit: () => undefined, on: () => undefined }, modelRegistry: registry } as any,
-      getAgent: (n: string) => byName.get(n),
-      askUser: o.askUser ?? (async () => ({ answer: "" })),
-      isAutonomous: o.isAutonomous, decider: o.decider, decisionAgent: o.decisionAgent,
-      entryOverrides: o.entryOverrides, onDecision: o.onDecision, onAgentStarted: o.onAgentStarted,
-      parentModel: { model: faux.getModel("faux-1") as any },
-    });
-  } finally {
-    faux.unregister();
-  }
+  return runFaux({ ...o, responder: (task, _model, context) => o.responder(task, systemText(context)) });
 }
 
 // ── Flow fixtures ──────────────────────────────────────────────────────────
@@ -139,20 +120,20 @@ const deployPick = (t: string) => {
   return "Staging";
 };
 
-const ran = (r: FlowResult, id: string) => r.results[id]?.status === "complete";
+const ran = (r: FauxRunResult, id: string) => r.results[id]?.status === "complete";
 
-// ── 1. Interactive single select ───────────────────────────────────────────
+// ── 1. The parent picks ────────────────────────────────────────────────────
 
-describe("e2e faux forks: interactive select", () => {
+describe("e2e faux forks: the parent picks", () => {
   it("the chosen option routes to its branch; the others are skipped; the question is template-expanded", async () => {
     const { flow, agents } = author(DEPLOY(), ["worker"]);
     const a = asker(() => ({ answer: "Production" }));
-    const r = await runFaux({ flow, agents, task: "billing-api v2", responder: respond(deployPick), askUser: a.askUser });
+    const r = await runFaux({ flow, agents, task: "billing-api v2", responder: respond(deployPick), parent: a.parent });
 
     expect(r.status).toBe("success");
     expect(a.asks).toHaveLength(1);
     expect(a.asks[0].question).toBe("Deploy billing-api v2? Scan said: SCAN done");
-    expect(a.asks[0].type).toBe("select");
+    expect(a.asks[0].kind).toBe("fork");
     expect(a.asks[0].options).toEqual(["Staging", "Production", "Canary"]);
     expect(r.results.production.summary).toBe("PRODUCTION done");
     expect(r.results.staging.status).toBe("skipped");
@@ -160,30 +141,31 @@ describe("e2e faux forks: interactive select", () => {
     expect(r.forks.target).toEqual({ answer: "Production" });
   });
 
-  it("a plain fork passes branches but no multiSelect / allowCustom / hasAutoAgent", async () => {
+  it("a plain fork offers no multiSelect / free text / delegation", async () => {
     const { flow, agents } = author(DEPLOY(), ["worker"]);
     const a = asker(() => ({ answer: "Staging" }));
-    await runFaux({ flow, agents, responder: respond(deployPick), askUser: a.askUser });
-    expect(a.asks[0].extra).toEqual({ branches: { Staging: "staging", Production: "production", Canary: "canary" } });
+    await runFaux({ flow, agents, responder: respond(deployPick), parent: a.parent });
+    expect(a.asks[0].multiSelect).toBeUndefined();
+    expect(a.asks[0].allowCustom).toBe(false);
+    expect(a.asks[0].canDecide).toBe(false);
   });
 
-  it("allowCustom + multiSelect + step agent: every flag reaches askUser", async () => {
+  it("allowCustom + multiSelect + step agent: every flag reaches the parent's question", async () => {
     const { flow, agents } = author(
       DEPLOY("    multiSelect: true\n    allowCustom: true\n    agent: router\n"), ["worker", "router"],
     );
     const a = asker(() => ({ answer: ["Canary"] }));
-    await runFaux({ flow, agents, responder: respond(deployPick), askUser: a.askUser });
-    expect(a.asks[0].extra).toMatchObject({ multiSelect: true, allowCustom: true, hasAutoAgent: true });
-    expect(a.asks[0].extra.branches).toEqual({ Staging: "staging", Production: "production", Canary: "canary" });
+    await runFaux({ flow, agents, responder: respond(deployPick), parent: a.parent });
+    expect(a.asks[0]).toMatchObject({ multiSelect: true, allowCustom: true, canDecide: true });
   });
 
-  it("the user's pick and notes are injected into the branch step's system prompt only", async () => {
+  it("the parent's pick and notes are injected into the branch step's system prompt only", async () => {
     const { flow, agents } = author(DEPLOY(), ["worker"]);
     const systems: Record<string, string> = {};
     const r = await runSys({
       flow, agents,
       responder: (t, sys) => { systems[marker(t)] = sys; return work(t); },
-      askUser: async () => ({ answer: "Canary", notes: "5% of traffic first" }),
+      parent: () => ({ answer: "Canary", notes: "5% of traffic first" }),
     });
     expect(r.status).toBe("success");
     expect(systems.CANARY).toContain("User Decision: target");
@@ -228,12 +210,12 @@ describe("e2e faux forks: multiSelect", () => {
     const started: string[] = [];
     const a = asker(() => ({ answer: ["Security", "Accessibility"] }));
     const r = await runFaux({
-      flow, agents, task: "the checkout page", responder: respond(() => undefined), askUser: a.askUser,
+      flow, agents, task: "the checkout page", responder: respond(() => undefined), parent: a.parent,
       onAgentStarted: (_n, step) => started.push(step),
     });
     expect(r.status).toBe("success");
     expect(a.asks[0].question).toBe("Which audits for the checkout page?");
-    expect(a.asks[0].extra.multiSelect).toBe(true);
+    expect(a.asks[0].multiSelect).toBe(true);
     expect(started.slice(0, 3)).toEqual(["which", "security", "a11y"]);
     expect(r.results.security.summary).toBe("SECURITY done");
     expect(r.results.a11y.summary).toBe("A11Y done");
@@ -245,7 +227,7 @@ describe("e2e faux forks: multiSelect", () => {
     const started: string[] = [];
     const r = await runFaux({
       flow, agents, responder: respond(() => undefined),
-      askUser: async () => ({ answer: ["Security", "Accessibility"] as any }),
+      parent: () => ({ answer: ["Security", "Accessibility"] }),
       onAgentStarted: (_n, step) => started.push(step),
     });
     expect(started).not.toContain("perf");
@@ -262,7 +244,7 @@ describe("e2e faux forks: multiSelect", () => {
       flow, agents,
       // each branch runs once; keep its first system prompt
       responder: (t, sys) => { systems[marker(t)] ??= sys; return work(t); },
-      askUser: async () => ({ answer: ["Security", "Performance"] as any, notes: "release blocker" }),
+      parent: () => ({ answer: ["Security", "Performance"], notes: "release blocker" }),
     });
     for (const m of ["SECURITY", "PERF"]) {
       expect(systems[m]).toContain("User Decision: which");
@@ -272,11 +254,11 @@ describe("e2e faux forks: multiSelect", () => {
   });
 });
 
-// ── 3. allowCustom "Other (describe)" ──────────────────────────────────────
+// ── 3. allowCustom: the parent replies with free text ──────────────────────
 
-const OTHER = { answer: "__custom_decide__", notes: "ship it live to everyone" };
+const OTHER = { answer: "ship it live to everyone" };
 
-describe("e2e faux forks: Other free text", () => {
+describe("e2e faux forks: free text from the parent", () => {
   it("step agent: the fork's agent receives the typed text and routes; notes travel to the branch", async () => {
     const { flow, agents } = author(DEPLOY("    allowCustom: true\n    agent: router\n"), ["worker", "router"]);
     const decisionTasks: string[] = [];
@@ -284,7 +266,7 @@ describe("e2e faux forks: Other free text", () => {
     const systems: Record<string, string> = {};
     const a = asker(() => OTHER);
     const r = await runSys({
-      flow, agents, askUser: a.askUser,
+      flow, agents, parent: a.parent,
       onAgentStarted: (n, s) => who.push([n, s]),
       responder: (t, sys) => {
         if (DECISION.test(t)) decisionTasks.push(t);
@@ -294,7 +276,7 @@ describe("e2e faux forks: Other free text", () => {
     });
     expect(r.status).toBe("success");
     expect(a.asks).toHaveLength(1);
-    expect(a.asks[0].extra).toMatchObject({ allowCustom: true, hasAutoAgent: true });
+    expect(a.asks[0]).toMatchObject({ allowCustom: true, canDecide: true });
     expect(decisionTasks).toHaveLength(1);
     expect(decisionTasks[0]).toContain("ship it live to everyone");
     expect(who.filter(([, s]) => s === "target").map(([n]) => n)).toContain("router");
@@ -312,14 +294,14 @@ describe("e2e faux forks: Other free text", () => {
     const seen: DecisionQuestion[] = [];
     const started: string[] = [];
     const events: DecisionEvent[] = [];
-    const a = asker(() => ({ answer: "__custom_decide__", notes: "just a small slice of users" }));
+    const a = asker(() => ({ answer: "just a small slice of users" }));
     const r = await runFaux({
-      flow, agents, askUser: a.askUser, responder: respond(() => "Staging"),
+      flow, agents, parent: a.parent, responder: respond(() => "Staging"),
       entryOverrides: { "system-one": cls("Canary", seen) },
       onAgentStarted: (n) => started.push(n), onDecision: (e) => events.push(e),
     });
     expect(r.status).toBe("success");
-    expect(a.asks[0].extra.hasAutoAgent).toBe(true);
+    expect(a.asks[0].canDecide).toBe(true);
     expect(seen).toHaveLength(1);
     expect(seen[0].state.userText).toBe("just a small slice of users");
     expect(Object.keys(seen[0].question.criteria)).toEqual(["Staging", "Production", "Canary"]);
@@ -329,17 +311,17 @@ describe("e2e faux forks: Other free text", () => {
     expect(r.forks.target).toEqual({ answer: "Canary", notes: "just a small slice of users" });
   });
 
-  it("flow-level decider chain also routes Other (and offers it)", async () => {
+  it("flow-level decider chain also routes free text (and offers delegation)", async () => {
     const { flow, agents } = author(
       DEPLOY("    allowCustom: true\n", "decider: [typesafe/jev-latest, agent]\n"), ["worker", "flow-decision"],
     );
     const seen: DecisionQuestion[] = [];
     const a = asker(() => OTHER);
     const r = await runFaux({
-      flow, agents, askUser: a.askUser, responder: respond(() => "Staging"),
+      flow, agents, parent: a.parent, responder: respond(() => "Staging"),
       entryOverrides: { "typesafe/jev-latest": cls("Production", seen) },
     });
-    expect(a.asks[0].extra.hasAutoAgent).toBe(true);
+    expect(a.asks[0].canDecide).toBe(true);
     expect(seen[0].state.userText).toBe("ship it live to everyone");
     expect(ran(r, "production")).toBe(true);
   });
@@ -348,68 +330,70 @@ describe("e2e faux forks: Other free text", () => {
     const { flow, agents } = author(DEPLOY("    allowCustom: true\n", "decision_agent: flow-router\n"), ["worker", "flow-router"]);
     const who: Array<[string, string]> = [];
     const decisionTasks: string[] = [];
-    const a = asker(() => ({ answer: "__custom_decide__", notes: "a few percent first" }));
+    const a = asker(() => ({ answer: "a few percent first" }));
     const r = await runFaux({
-      flow, agents, askUser: a.askUser,
+      flow, agents, parent: a.parent,
       onAgentStarted: (n, s) => who.push([n, s]),
       responder: (t) => { if (DECISION.test(t)) decisionTasks.push(t); return respond(deployPick)(t); },
     });
     expect(r.status).toBe("success");
-    expect(a.asks[0].extra).toMatchObject({ allowCustom: true, hasAutoAgent: true });
+    expect(a.asks[0]).toMatchObject({ allowCustom: true, canDecide: true });
     expect(who).toContainEqual(["flow-router", "target"]);
     expect(decisionTasks[0]).toContain("a few percent first");
     expect(r.forks.target.answer).toBe("Canary");
     expect(ran(r, "canary")).toBe(true);
   });
 
-  it("settings flows.decider (runFaux decider option) routes Other when the flow declares nothing", async () => {
+  it("settings flows.decider (runFaux decider option) routes free text when the flow declares nothing", async () => {
     const { flow, agents } = author(DEPLOY("    allowCustom: true\n"), ["worker", "flow-decision"]);
     const seen: DecisionQuestion[] = [];
     const a = asker(() => OTHER);
     const r = await runFaux({
-      flow, agents, askUser: a.askUser, responder: respond(() => "Staging"),
+      flow, agents, parent: a.parent, responder: respond(() => "Staging"),
       decider: { entries: ["system-one"] } as any,
       entryOverrides: { "system-one": cls("Production", seen) },
     });
-    expect(a.asks[0].extra.hasAutoAgent).toBe(true);
+    expect(a.asks[0].canDecide).toBe(true);
     expect(seen[0].state.userText).toBe("ship it live to everyone");
     expect(r.forks.target.answer).toBe("Production");
     expect(ran(r, "production")).toBe(true);
   });
 
-  it("nothing routes Other: hasAutoAgent is false and no decision agent ever runs", async () => {
+  it("nothing can decide: no delegation is offered and no decision agent ever runs", async () => {
     const { flow, agents } = author(DEPLOY("    allowCustom: true\n"), ["worker", "flow-decision"]);
     const started: string[] = [];
     const a = asker(() => ({ answer: "Staging" }));
     const r = await runFaux({
-      flow, agents, askUser: a.askUser, responder: respond(() => "Canary"),
-      decisionAgent: "flow-decision", // flows.decisionAgent alone does not make the fork auto-decidable
+      flow, agents, parent: a.parent, responder: respond(() => "Canary"),
+      decisionAgent: "flow-decision", // flows.decisionAgent alone does not make the fork decidable
       onAgentStarted: (n) => started.push(n),
     });
-    expect(a.asks[0].extra.hasAutoAgent).toBeUndefined();
-    expect(a.asks[0].extra.allowCustom).toBe(true);
+    expect(a.asks[0].canDecide).toBe(false);
+    expect(a.asks[0].allowCustom).toBe(true);
     expect(started).not.toContain("flow-decision");
     expect(ran(r, "staging")).toBe(true);
   });
 
-  it("Other text the decider cannot map: the user is asked again with the same question, options and extra", async () => {
+  it("free text the decider cannot map: the parent is asked once more, options only", async () => {
     const { flow, agents } = author(DEPLOY("    allowCustom: true\n    agent: router\n"), ["worker", "router"]);
-    const a = asker((_q, n) => (n === 0 ? { answer: "__custom_decide__", notes: "hmm, whatever" } : { answer: "Canary" }));
-    const r = await runFaux({ flow, agents, task: "svc", askUser: a.askUser, responder: respond(() => undefined) });
+    const a = asker((_q, n) => (n === 0 ? { answer: "hmm, whatever" } : { answer: "Canary" }));
+    const r = await runFaux({ flow, agents, task: "svc", parent: a.parent, responder: respond(() => undefined) });
     expect(a.asks).toHaveLength(2);
-    expect(a.asks[1]).toEqual(a.asks[0]);
+    expect(a.asks[1].options).toEqual(a.asks[0].options);
+    expect(a.asks[1]).toMatchObject({ allowCustom: false, canDecide: false });
+    expect(a.asks[1].question).toContain(a.asks[0].question);
     expect(r.status).toBe("success");
     expect(r.forks.target.answer).toBe("Canary");
     expect(ran(r, "canary")).toBe(true);
     expect(ran(r, "staging")).toBe(false);
   });
 
-  it("Other answered by a decision agent that finishes \"blocked\" with a branch: not routed, user re-asked", async () => {
+  it("free text answered by a decision agent that finishes \"blocked\" with a branch: not routed, parent re-asked", async () => {
     const { flow, agents } = author(DEPLOY("    allowCustom: true\n    agent: router\n"), ["worker", "router"]);
     const a = asker((_q, n) => (n === 0 ? OTHER : { answer: "Staging" }));
     const events: DecisionEvent[] = [];
     const r = await runFaux({
-      flow, agents, askUser: a.askUser, onDecision: (e) => events.push(e),
+      flow, agents, parent: a.parent, onDecision: (e) => events.push(e),
       responder: (t) => DECISION.test(t)
         ? scriptFinish({ status: "blocked", summary: "cannot decide safely", branch: "Production" })
         : work(t),
@@ -421,20 +405,20 @@ describe("e2e faux forks: Other free text", () => {
   });
 });
 
-// ── 4. Auto-decide ─────────────────────────────────────────────────────────
+// ── 4. Delegation (decide) ─────────────────────────────────────────────────
 
-describe("e2e faux forks: Auto-decide", () => {
-  it("__auto_decide__ hands the fork to its agent; the user is asked once", async () => {
+describe("e2e faux forks: the parent delegates", () => {
+  it("decide hands the fork to its agent; the parent is asked once", async () => {
     const { flow, agents } = author(DEPLOY("    agent: router\n"), ["worker", "router"]);
     const who: Array<[string, string]> = [];
     const systems: Record<string, string> = {};
-    const a = asker(() => ({ answer: "__auto_decide__" }));
+    const a = asker(() => ({ decide: true }));
     const r = await runSys({
-      flow, agents, askUser: a.askUser, onAgentStarted: (n, s) => who.push([n, s]),
+      flow, agents, parent: a.parent, onAgentStarted: (n, s) => who.push([n, s]),
       responder: (t, sys) => { if (!DECISION.test(t)) systems[marker(t)] = sys; return respond(() => "Canary")(t); },
     });
     expect(a.asks).toHaveLength(1);
-    expect(a.asks[0].extra.hasAutoAgent).toBe(true);
+    expect(a.asks[0].canDecide).toBe(true);
     expect(who.filter(([, s]) => s === "target").map(([n]) => n)).toContain("router");
     expect(r.forks.target.answer).toBe("Canary");
     expect(ran(r, "canary")).toBe(true);
@@ -442,24 +426,24 @@ describe("e2e faux forks: Auto-decide", () => {
     expect(systems.CANARY).toContain("Decided by: router");
   });
 
-  it("__auto_decide__ whose agent yields no branch: user is told and asked again with the same options", async () => {
+  it("decide whose agent yields no branch: the parent is asked again with the same options", async () => {
     const { flow, agents } = author(DEPLOY("    agent: router\n"), ["worker", "router"]);
-    const a = asker((_q, n) => (n === 0 ? { answer: "__auto_decide__" } : { answer: "Production" }));
-    const r = await runFaux({ flow, agents, task: "svc", askUser: a.askUser, responder: respond(() => undefined) });
+    const a = asker((_q, n) => (n === 0 ? { decide: true } : { answer: "Production" }));
+    const r = await runFaux({ flow, agents, task: "svc", parent: a.parent, responder: respond(() => undefined) });
     expect(a.asks).toHaveLength(2);
-    expect(a.asks[1].question).toBe(a.asks[0].question);
+    expect(a.asks[1].question).toContain(a.asks[0].question);
     expect(a.asks[1].options).toEqual(["Staging", "Production", "Canary"]);
-    expect(a.asks[1].extra).toEqual(a.asks[0].extra);
+    expect(a.asks[1].canDecide).toBe(false);
     expect(r.status).toBe("success");
     expect(ran(r, "production")).toBe(true);
     for (const id of ["staging", "canary"]) expect(ran(r, id)).toBe(false);
   });
 
-  it("__auto_decide__ answered with status \"error\" + branch is ignored (re-ask), not routed", async () => {
+  it("decide answered with status \"error\" + branch is ignored (re-ask), not routed", async () => {
     const { flow, agents } = author(DEPLOY("    agent: router\n"), ["worker", "router"]);
-    const a = asker((_q, n) => (n === 0 ? { answer: "__auto_decide__" } : { answer: "Staging" }));
+    const a = asker((_q, n) => (n === 0 ? { decide: true } : { answer: "Staging" }));
     const r = await runFaux({
-      flow, agents, askUser: a.askUser,
+      flow, agents, parent: a.parent,
       responder: (t) => DECISION.test(t) ? scriptFinish({ status: "error", summary: "broken", branch: "Canary" }) : work(t),
     });
     expect(a.asks).toHaveLength(2);

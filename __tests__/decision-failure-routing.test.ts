@@ -75,26 +75,37 @@ steps:
   });
 
   it("autonomous fork exhausted + on_error → routes to report", async () => {
-    const r = await runFaux({ flow: flowWith("fork", { on_error: "report" }), agents, responder: noBranch, isAutonomous: () => true });
+    const r = await runFaux({ flow: flowWith("fork", { on_error: "report" }), agents, responder: noBranch });
     expect(ran(r, "report")).toBe(true);
     expect(r.status).toBe("success");
   });
 
   it("autonomous fork exhausted without on_error → halts", async () => {
-    const r = await runFaux({ flow: flowWith("fork"), agents, responder: noBranch, isAutonomous: () => true });
+    const r = await runFaux({ flow: flowWith("fork"), agents, responder: noBranch });
     expect(r.status).toBe("error");
   });
 
-  it("interactive fork exhausted still re-asks (on_error does not intercept)", async () => {
+  it("parent-delegated fork exhausted with on_error routes there (no re-ask)", async () => {
     const asked: string[] = [];
-    const answers = ["__auto_decide__", "yes"];
     const r = await runFaux({
       flow: flowWith("fork", { on_error: "report" }), agents, responder: noBranch,
-      askUser: async (q: string) => { asked.push(q); return { answer: answers.shift() ?? "yes" }; },
+      parent: (q) => { asked.push(q.question); return { decide: true }; },
+    });
+    expect(asked.length).toBe(1);
+    expect(ran(r, "report")).toBe(true);
+    expect(ran(r, "finish")).toBe(false);
+  });
+
+  it("parent-delegated fork exhausted without on_error re-asks once, options only", async () => {
+    const asked: Array<{ canDecide?: boolean }> = [];
+    const answers: Array<{ decide: true } | { answer: string }> = [{ decide: true }, { answer: "yes" }];
+    const r = await runFaux({
+      flow: flowWith("fork"), agents, responder: noBranch,
+      parent: (q) => { asked.push(q); return answers.shift() ?? { answer: "yes" }; },
     });
     expect(asked.length).toBe(2);
+    expect(asked[1].canDecide).toBe(false);
     expect(ran(r, "finish")).toBe(true);
-    expect(ran(r, "report")).toBe(false);
   });
 });
 

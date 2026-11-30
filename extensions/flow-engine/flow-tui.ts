@@ -38,7 +38,6 @@ const cardName = (agentName: string, stepId: string, itemIndex?: number) =>
 const itemFields = (item?: ItemRef) => (item ? { itemIndex: item.index, itemCount: item.count } : {});
 import { renderBox } from "../flow-dashboard/box-renderer.js";
 import { renderSummaryContent } from "../flow-summary/summary-render.js";
-import { isAutonomousMode, setAutonomousMode } from "../autonomous-mode.js";
 
 // ---- Module-scoped state ---------------------------------------------------
 
@@ -50,11 +49,6 @@ let tui: any = null;
 let overlayOpen = false;
 let overlayDone: ((result: null) => void) | null = null;
 let piRef: ExtensionAPI | null = null;
-
-// Invalidator for the AUTO footer segment, set when the segment registers at
-// session_start. Hoisted to module scope so the keybinding handler (registered
-// once in setupFlowTui) can repaint the footer on toggle.
-let invalidateAutoFooter: (() => void) | null = null;
 
 // Lifecycle-scoped input handler unsubscribers
 let unsubDashboardInput: (() => void) | null = null;
@@ -77,13 +71,6 @@ function requestRender() {
   tui?.requestRender();
 }
 
-// Toggle flow autonomous (AUTO) mode and repaint affected UI.
-function toggleAutonomousMode(pi: ExtensionAPI): void {
-  setAutonomousMode(!isAutonomousMode());
-  pi.events.emit("flow:autonomous-mode-changed", { enabled: isAutonomousMode() });
-  requestRender();
-  invalidateAutoFooter?.();
-}
 
 // Global flow.abort (alt+x): abort a running flow, else dismiss a mounted
 // summary widget. No-op when neither is active, so the key falls through.
@@ -637,7 +624,6 @@ export class EventEmitObserver implements FlowObserver {
       steps,
       description: flow.description,
       maxConcurrent: flow.max_concurrent,
-      autonomousMode: isAutonomousMode(),
       source: flow.source,
     });
     // Open the flush gate at START so the session file exists for the whole
@@ -794,6 +780,10 @@ export class EventEmitObserver implements FlowObserver {
     this.emit("flow:question", { ...q });
   }
 
+  onContextWrite(stepId: string, key: string, value: unknown): void {
+    this.emit("flow:context", { stepId, key, value });
+  }
+
   onAnswer(q: OpenQuestion, via: CloseVia): void {
     this.emit("flow:answer", { question_id: q.question_id, stepId: q.stepId, agent: q.agent, kind: q.kind, via });
   }
@@ -858,11 +848,7 @@ export function setupFlowTui(pi: ExtensionAPI, flowManager: FlowManager): void {
   // are user-rebindable and parsed consistently across terminals, and so they
   // do not collide with pi-ai's ctrl+<letter> editor/app defaults
   // (e.g. ctrl+o app.tools.expand, ctrl+t app.thinking.toggle, ctrl+a
-  // tui.editor.cursorLineStart). alt+a/o/x are unbound in pi defaults.
-  pi.registerShortcut(Key.alt("a"), {
-    description: "Toggle flow autonomous (AUTO) mode",
-    handler: () => toggleAutonomousMode(pi),
-  });
+  // tui.editor.cursorLineStart). alt+o/x are unbound in pi defaults.
   pi.registerShortcut(Key.alt("x"), {
     description: "Abort running flow / dismiss flow summary",
     handler: () => abortOrDismiss(flowManager),
@@ -1010,23 +996,6 @@ export function setupFlowTui(pi: ExtensionAPI, flowManager: FlowManager): void {
   pi.on("session_start", (_event: any, ctx: any) => {
     uiCtx = ctx.ui;
 
-    // Register autonomous mode footer segment (must happen at session_start,
-    // after flow-footer's activate() has registered the event listener).
-    // invalidateAutoFooter is module-scoped so the AUTO keybinding (registered
-    // in setupFlowTui) can repaint this segment.
-    pi.events?.emit("flow:register-footer-segment", {
-      name: "autonomous-mode",
-      render: (theme?: any) => {
-        const label = "AUTO";
-        if (!theme?.fg) return isAutonomousMode() ? label : null;
-        return isAutonomousMode()
-          ? theme.fg("accent", label)
-          : theme.fg("dim", label);
-      },
-      onRegistered: (invalidate: () => void) => {
-        invalidateAutoFooter = invalidate;
-      },
-    });
     // Abort (alt+x) and inspect (alt+o) are registered as keybinding-manager
     // shortcuts in setupFlowTui; modal navigation (arrows/Enter/Esc/Backspace)
     // is captured by the dashboard/summary input handlers, which are

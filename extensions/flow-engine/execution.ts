@@ -1,4 +1,4 @@
-import type { AgentConfig, AgentResult, ParsedResult, StepResultValue, TemplateContext, ToolCallRecord } from "./types.js";
+import type { AgentConfig, AgentResult, ContextKeyDecl, ParsedResult, StepResultValue, TemplateContext, ToolCallRecord } from "./types.js";
 import { classifyAgentOutcome } from "./failure.js";
 import { createFinishLatch, describeBadFinish } from "./finish-latch.js";
 import type { ExtensionAPI, ExtensionFactory, ExtensionUIContext, ModelRuntime, ResourceLoader } from "@earendil-works/pi-coding-agent";
@@ -15,12 +15,14 @@ import {
   createLsTool,
   createExtensionRuntime,
   createEventBus,
+  generateUnifiedPatch,
 } from "@earendil-works/pi-coding-agent";
 import type { ModelRegistry, Skill } from "@earendil-works/pi-coding-agent";
 import { resolveAgentModel, type ParentModelSnapshot } from "./model-roles.js";
 import { parseResult } from "./result-parser.js";
 import type { GuardOptions } from "./guard.js";
 import { createGuardExtension } from "./guard.js";
+import { ASK_PROMPT_CAN, ASK_PROMPT_CANNOT } from "./tools/ask-parent.js";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve as pathResolve, join as pathJoin, dirname } from "node:path";
 
@@ -75,6 +77,7 @@ export function expandTemplateVariables(template: string, ctx: TemplateContext):
     .replace(/\$\{\{task\}\}/g, () => ctx.task)
     .replace(/\$\{\{input\.([\w-]+)\}\}/g, (_, name) => ctx.inputs[name] ?? "")
     .replace(/\$\{\{flow\.input\.([\w-]+)\}\}/g, (_, name) => serializeForText(ctx.flowInput?.[name]))
+    .replace(/\$\{\{context\.([\w]+)\}\}/g, (_, key) => serializeForText(ctx.context?.[key]))
     .replace(/\$\{\{result\.([\w-]+)\.status\}\}/g, (_, id) => ctx.results[id]?.status ?? "")
     .replace(/\$\{\{result\.([\w-]+)\.summary\}\}/g, (_, id) => ctx.results[id]?.summary ?? "")
     // The agent's reply text; a declared output of the same name wins.
@@ -147,6 +150,7 @@ function expandItemVariables(template: string, ctx: TemplateContext): string {
 const WHOLE_RESULT_FIELD = /^\$\{\{result\.([\w-]+)\.([\w]+)\}\}$/;
 const WHOLE_RESULT_BARE = /^\$\{\{result\.([\w-]+)\}\}$/;
 const WHOLE_FLOW_INPUT = /^\$\{\{flow\.input\.([\w-]+)\}\}$/;
+const WHOLE_CONTEXT = /^\$\{\{context\.([\w]+)\}\}$/;
 
 /**
  * Resolve a code-node input value (Option A / typed delivery). When the input
@@ -171,6 +175,8 @@ export function resolveCodeInput(template: string, ctx: TemplateContext): unknow
   if (b) return ctx.results[b[1]]?.fullOutput ?? "";
   const fi = template.match(WHOLE_FLOW_INPUT);
   if (fi) return ctx.flowInput?.[fi[1]] ?? "";
+  const cx = template.match(WHOLE_CONTEXT);
+  if (cx) return ctx.context?.[cx[1]] ?? "";
   return expandTemplateVariables(template, ctx);
 }
 
@@ -215,6 +221,11 @@ export interface SpawnOptions {
   /** Engine-injected `ask_parent` (parent-attached worker agents): replaces any
    *  same-named custom tool and is never guard-blocked. See change: add-flow-parent-mailbox. */
   askParentTool?: any;
+  /** Agent / agent-decision steps: append the `## Asking the parent` section
+   *  stating whether the agent can ask. See change: flow-context-and-parent-asks. */
+  askStatus?: "can" | "cannot";
+  /** Run-context keys this step may write via finish({ context }). */
+  contextKeys?: ContextKeyDecl[];
   onToolCall?: (toolName: string, input: any) => void;
   onToolResult?: (toolName: string, output: any, isError: boolean) => void;
   onAssistantText?: (text: string) => void;
@@ -307,6 +318,10 @@ export async function spawnAgent(options: SpawnOptions): Promise<AgentResult> {
   const { agent, task, templateContext, pi, cwd } = options;
   const startTime = Date.now();
   const toolCalls: ToolCallRecord[] = [];
+  // File changes through edit / write (change: flow-context-and-parent-asks):
+  // snapshot the file at tool start, record the unified patch at a successful end.
+  const changeSnapshots = new Map<string, { path: string; abs: string; before: string | null }>();
+  const changes: Array<{ path: string; patch: string }> = [];
 
   // Check if already aborted before creating session
   if (options.signal?.aborted) {
@@ -370,6 +385,10 @@ export async function spawnAgent(options: SpawnOptions): Promise<AgentResult> {
   if (options.preambleSections?.length) {
     const preamble = options.preambleSections.join("\n\n---\n\n");
     systemPrompt = `## Context\n\n${preamble}\n\n` + systemPrompt;
+  }
+
+  if (options.askStatus) {
+    systemPrompt += `\n\n## Asking the parent\n\n${options.askStatus === "can" ? ASK_PROMPT_CAN : ASK_PROMPT_CANNOT}`;
   }
 
 
@@ -464,6 +483,7 @@ export async function spawnAgent(options: SpawnOptions): Promise<AgentResult> {
     decisionMulti: options.decisionMulti,
     agentOutputs: agent.outputs,
     allowAskUser: !!options.onExtensionUIRequest,
+    contextKeys: options.contextKeys,
   };
 
   // Build extension factories array
@@ -656,6 +676,12 @@ export async function spawnAgent(options: SpawnOptions): Promise<AgentResult> {
         };
         toolCalls.push(tc);
         if (event.toolCallId) recordsByCallId.set(event.toolCallId, tc);
+        if ((event.toolName === "edit" || event.toolName === "write") && typeof event.args?.path === "string" && event.toolCallId) {
+          const abs = pathResolve(options.cwd, event.args.path);
+          let before: string | null = null;
+          try { before = existsSync(abs) ? readFileSync(abs, "utf-8") : null; } catch { before = null; }
+          changeSnapshots.set(event.toolCallId, { path: event.args.path, abs, before });
+        }
         options.onToolCall?.(event.toolName, event.args);
         break;
       }
@@ -673,6 +699,17 @@ export async function spawnAgent(options: SpawnOptions): Promise<AgentResult> {
           rec.isError = !!event.isError;
         }
         options.onToolResult?.(event.toolName || rec?.toolName || "", output, !!event.isError);
+        const snap = event.toolCallId ? changeSnapshots.get(event.toolCallId) : undefined;
+        if (snap) {
+          changeSnapshots.delete(event.toolCallId);
+          if (!event.isError) {
+            let patch: string | undefined = typeof rawResult?.details?.patch === "string" ? rawResult.details.patch : undefined;
+            if (patch === undefined) {
+              try { patch = generateUnifiedPatch(snap.path, snap.before ?? "", readFileSync(snap.abs, "utf-8")); } catch { patch = undefined; }
+            }
+            if (patch) changes.push({ path: snap.path, patch });
+          }
+        }
 
         // First-correct-finish-wins latch (D2/D3). The latch freezes the first
         // non-error finish and tells us to abort exactly once; it runs AFTER
@@ -847,6 +884,16 @@ export async function spawnAgent(options: SpawnOptions): Promise<AgentResult> {
     }
   }
 
+  // Run-context writes (change: flow-context-and-parent-asks): only the step's keys, coerced to their types.
+  let contextWrites: Record<string, unknown> | undefined;
+  const ctxParam = finishParams?.context;
+  if (ctxParam && typeof ctxParam === "object" && options.contextKeys?.length) {
+    for (const k of options.contextKeys) {
+      if ((ctxParam as Record<string, unknown>)[k.name] === undefined) continue;
+      (contextWrites ??= {})[k.name] = coerceDeclaredOutput((ctxParam as Record<string, unknown>)[k.name], k.type);
+    }
+  }
+
   // Structural outcome classification (success | soft | hard). The DAG
   // scheduler routes on `outcome`, not on `parsed.status === "complete"`.
   let { outcome, failureInfo } = classifyAgentOutcome(finishParams ?? undefined, lastApiError);
@@ -876,6 +923,8 @@ export async function spawnAgent(options: SpawnOptions): Promise<AgentResult> {
     tokens: { ...accumulatedTokens },
     finishParams: finishParams ?? undefined,
     typedOutputs: Object.keys(typedOutputs).length > 0 ? typedOutputs : undefined,
+    ...(contextWrites ? { contextWrites } : {}),
+    ...(changes.length ? { changes } : {}),
     outcome,
     failureInfo,
   };

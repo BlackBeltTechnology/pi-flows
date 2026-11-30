@@ -154,7 +154,7 @@ steps:
     const { turns, responder } = countingResponder();
     const result = await runFaux({
       flow: parseFlowYamlString(yaml, "<e2e>"), agents, responder,
-      isAutonomous: () => true,
+
     });
     expect(result.status).toBe("error");
     expect(turns).toEqual([]);

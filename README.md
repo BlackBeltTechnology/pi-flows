@@ -83,7 +83,6 @@ pi-flows does no Anthropic-specific prompt or wire handling. Flow agents get pi'
 | `/flows` | List and manage flows (run, delete) |
 | `/skill:manage-flows` | Load the flow/agent create-and-edit reference skill |
 | `/flows:delete` | Delete a flow |
-| `alt+a` | Toggle auto-routing (agents decide fork branches autonomously) |
 | `alt+x` | Abort running flow / dismiss flow summary |
 | `alt+o` | Inspect agents (enter dashboard/summary navigate mode) |
 | `alt+t` | Toggle thinking in the agent-detail overlay |
@@ -147,7 +146,7 @@ Every step declares an explicit `type:` (the parser does not infer it). There ar
     research_context: "${{result.research.summary}}"
 ```
 
-**Fork** — present a choice to the user (or let an agent decide in auto-routing mode):
+**Fork** — ask the main session's model to choose (it may ask you, or delegate to the fork's decider):
 ```yaml
 - id: choose
   type: fork
@@ -156,8 +155,12 @@ Every step declares an explicit `type:` (the parser does not infer it). There ar
   branches:
     Quick fix: quick-step
     Full refactor: refactor-step
-  agent: flow-decision    # used when alt+a (AUTO) is active
+  agent: flow-decision    # decides when the parent delegates, or when no answer can come
+  ask_default: Quick fix  # first fallback: detached runs, ask: false, or a timeout
 ```
+With nobody to answer (a detached run, or `ask: false`) a fork uses its fallback: `ask_default`, else its decider, else `on_error` / failure — never a silent first option.
+
+**Ask switch** — `ask: true | false` on `agent`, `agent-decision` and `fork` steps (flow-level `ask:` sets the default; `agent`/`fork` default `true`, `agent-decision` `false`). For agents it adds or removes the `ask_parent` tool, so an agent that must never block simply cannot ask. Code nodes have no switch: a handler asks when it calls `ctx.parent.ask`.
 
 **Agent Decision** — an agent calls `finish({ branch })` to route; a branch pointing at an earlier step is a loop (bounded by `max_iterations`):
 ```yaml

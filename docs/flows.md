@@ -37,6 +37,9 @@ inputs:
 | `inputs` | | Optional typed input schema (see [Typed Flow Inputs](#typed-flow-inputs)) |
 | `decider` | | Default [decider chain](#decider-chain-classifier-decisions) for decision steps without their own |
 | `decision_agent` | | Agent that makes decisions for `fork` / `agent-decision` steps without their own `agent:` (see [Decision agent selection](#decision-agent-selection)) |
+| `context` | | Declared [run-context](#run-context) keys: a list of `{ name, type?, description?, default? }`, read as `${{context.KEY}}` and written by steps listed in their `writes_context:`. |
+| `parent` | | `optional` (default) or `required`. `required` declines a detached start before any step runs (see [Flows that require a parent](#flows-that-require-a-parent)). Any other value is a parse error. |
+| `ask` | | Default [ask switch](#the-ask-switch) (`true` / `false`) for `agent`, `agent-decision` and `fork` steps without their own `ask:`. Without it, `agent` and `fork` steps default to `true`, `agent-decision` to `false`. |
 
 When a flow completes, pi-flows appends one message `[flow] <name> <status>: <summary>` (status is `success`, `error`, or `aborted`) to the parent session. This persists the run for `/resume` and reports the outcome; pi-flows never shuts down or ends the session — that is the host/automation layer's responsibility.
 
@@ -91,6 +94,7 @@ steps:
 | `task` | Task override (template string). If omitted, uses the flow's task |
 | `blockedBy` | Array of step IDs that must complete before this step starts |
 | `inputs` | Named inputs wired from template expressions |
+| `ask` | `true` / `false` — whether the agent may ask the parent in a parent-attached run (see [The ask switch](#the-ask-switch)). Defaults to the flow's `ask:`, else `true`. |
 | `on_error` | Step ID to route to on error. Must be a step later in file order (not itself); a backward `on_error` is a validation error. |
 
 > On success a step **falls through** to the next step in file order — there is no success-routing field. To order a later step after this one use `blockedBy`; to select a forward path (including skipping steps) use a `fork` or `code-decision` node.
@@ -126,7 +130,7 @@ steps:
 
 ### Fork Step
 
-Ask the parent session to choose (parent-attached run) or let the decider chain / first option decide (detached run). The selected option determines which branch runs. Forks never open a human dialog; the parent model escalates to the user with its own `ask_user` when it must.
+Ask the parent session to choose (parent-attached run, `ask: true`), or resolve through the fork's [fallback](#fork-fallback) when it cannot ask. The selected option determines which branch runs. Forks never open a human dialog; the parent model escalates to the user with its own `ask_user` when it must.
 
 **Syntax:**
 
@@ -140,8 +144,11 @@ Ask the parent session to choose (parent-attached run) or let the decider chain 
       Full refactor: refactor-step
     allowCustom: true
     agent: router-agent
-    ask_timeout_s: 600         # optional, with ask_default
-    ask_default: Quick fix
+    ask: true                  # default; false = never ask, use the fallback
+    ask_timeout_s: 600         # optional, requires ask_default
+    ask_default: Quick fix     # optional; the fork's first fallback
+    ask_context:               # optional; payload shown with the question
+      findings: "${{result.review.summary}}"
 ```
 
 **Field reference:**
@@ -154,11 +161,13 @@ Ask the parent session to choose (parent-attached run) or let the decider chain 
 | `branches` | ✓ | Map of option text → step ID |
 | `allowCustom` | | Lets the parent answer with free text, which the fork's decider chain maps to a branch (see [Free text](#fork-free-text)). Accepted only when the fork has `agent:`, a `decider:` chain (step or flow), the flow has `decision_agent:`, or the `flows.decider` setting is set; otherwise validation only warns. |
 | `multiSelect` | | Allow selecting multiple options. Each selected branch runs exactly once, sequentially. |
-| `agent` | | Decision agent for this fork (autonomous decisions, delegation by the parent, free text). Optional: without it the agent is picked by [Decision agent selection](#decision-agent-selection). |
+| `agent` | | Decision agent for this fork's decider chain (fallback, delegation by the parent, free text). Optional: without it the agent is picked by [Decision agent selection](#decision-agent-selection). |
 | `decider` | | Decider chain for this fork (see [Decider chain](#decider-chain-classifier-decisions)). |
 | `task` | | Task description for the decision agent. Defaults to question + options. |
+| `ask` | | `true` lets the fork ask the parent in a parent-attached run; `false` never asks and always uses the [fallback](#fork-fallback). Defaults to the flow's `ask:`, else `true`. A fork with `ask: false` and no `ask_default`, no decider (step `agent:` / `decider:`, flow `decider:` / `decision_agent:`) and no `on_error` is a validation error. |
 | `ask_timeout_s` | | Parent-attached runs: seconds (integer 1–86400) until the question closes and the fork takes `ask_default`. Requires `ask_default`. |
-| `ask_default` | | Option taken on timeout; a list of options only with `multiSelect`. Must be among `options`. Requires `ask_timeout_s`. Loading and validation reject a missing pair, an out-of-range timeout or a default not among the options. |
+| `ask_default` | | The fork's first [fallback](#fork-fallback): the option taken when the fork cannot ask or its question times out; a list of options only with `multiSelect`. Must be among `options`. May be declared without `ask_timeout_s`. Loading and validation reject an out-of-range timeout, `ask_timeout_s` without `ask_default`, or a default not among the options. |
+| `ask_context` | | Mapping of name → template, expanded when the fork asks and sent as the question's `payload` in its [context block](#question-context-block). Templates are validated like `task` templates. |
 
 **Behavior:**
 
@@ -166,7 +175,7 @@ Ask the parent session to choose (parent-attached run) or let the decider chain 
 - **Multi-select:** Each selected branch runs exactly once, sequentially; unselected branches get synthetic skipped results. Execution then continues after the branches. The fork answer is recorded as the list.
 - **After selection:** The reply's `notes` become the fork's notes. Fork context is **automatically injected** into the branch step's system prompt.
 
-**Parent-attached run:** the fork always asks the parent (see [Parent-attached runs](#parent-attached-runs)), whatever the autonomous toggle. The parent replies with `flow_control reply`:
+**Parent-attached run, `ask: true`:** the fork asks the parent (see [Parent-attached runs](#parent-attached-runs)). The parent replies with `flow_control reply`:
 
 | Reply | Accepted when | Result |
 |---|---|---|
@@ -174,19 +183,38 @@ Ask the parent session to choose (parent-attached run) or let the decider chain 
 | `decide: true` (+ `notes`) | the fork has a decider | Resolved by the [decider chain](#decider-chain-classifier-decisions), steered by `notes`. |
 | free text | the fork has a decider and `allowCustom: true` | Resolved by the decider chain with the text as guidance (see [Free text](#fork-free-text)). |
 
-"Has a decider": the fork has `agent:`, a `decider:` chain (step or flow), the flow has `decision_agent:`, or the setting `flows.decider` is set. Without one, `decide` and free text are rejected as invalid (the question stays open). Delegating never changes the global autonomous setting. If a delegated chain produces no valid branch, the fork routes to `on_error` when set; otherwise the parent is asked once more, with the reason, accepting only the options. On `ask_timeout_s` the fork takes `ask_default`. If the question closes (run ended, halt, step aborted) the fork ends cancelled and no branch runs.
+"Has a decider": the fork has `agent:`, a `decider:` chain (step or flow), the flow has `decision_agent:`, or the setting `flows.decider` is set. Without one, `decide` and free text are rejected as invalid (the question stays open). If a delegated chain produces no valid branch, the fork routes to `on_error` when set; otherwise the parent is asked once more, with the reason, accepting only the options. If the question times out without an answer, the fork uses its [fallback](#fork-fallback) (with `ask_timeout_s`, that is `ask_default`). If the question closes (run ended, halt, step aborted) the fork ends cancelled and no branch runs.
 
-**Detached run, autonomous mode:** When alt+a is active, every fork is decided by its [decider chain](#decider-chain-classifier-decisions). Entries are tried in order; the first trusted, valid label routes (so listed classifiers run before `agent`). The `agent` entry (the default chain is `[agent]`) runs the decision agent: the step's `agent:`, else the flow's `decision_agent:`, else the setting `flows.decisionAgent`, else the built-in `flow-decision` (see [Decision agent selection](#decision-agent-selection)). An `agent:` on the fork is not required. If every entry fails, the step fails (routed by `on_error` when set); there is no default branch.
+#### Fork fallback
 
-**Detached run, autonomous mode off:** the fork takes its first option without asking anyone.
+A fork uses its fallback when it cannot ask — the run is detached, or its effective `ask` is `false` — or when its question times out without an answer. The fallback is the first of:
 
-The setting `flows.decisionAgent` alone does not make a fork delegable.
+1. **`ask_default`**, when declared.
+2. **The fork's [decider chain](#decider-chain-classifier-decisions)**, when the fork has a decider: it declares `agent:` or `decider:`, the flow has `decider:` or `decision_agent:`, or the setting `flows.decider` is set. Entries are tried in order; the first trusted, valid label routes (so listed classifiers run before `agent`). The `agent` entry (the default chain is `[agent]`) runs the decision agent picked by [Decision agent selection](#decision-agent-selection). If every entry fails, the step fails (routed by `on_error` when set).
+3. **A soft failure:** the fork routes to `on_error` when set; otherwise the run hard-fails with an error naming the fork.
+
+A fork never takes its first option by default. The setting `flows.decisionAgent` alone does not give a fork a decider, so it neither makes a fork delegable nor serves as its fallback.
+
+```mermaid
+flowchart TD
+  F[fork] --> Q{parent-attached<br/>and ask: true?}
+  Q -- yes --> A[ask the parent]
+  A -- answer --> R[route]
+  A -- timeout --> D
+  Q -- no --> D{ask_default?}
+  D -- yes --> R
+  D -- no --> C{has a decider?}
+  C -- yes --> DC[decider chain] --> R
+  C -- no --> E{on_error?}
+  E -- yes --> OE[route to on_error]
+  E -- no --> H[run hard-fails]
+```
 
 #### Fork free text
 
 When the parent replies with free text (`allowCustom: true`, fork has a decider):
 
-- The text goes to the same decider chain as an autonomous fork. The agent entry sees it appended to the task; a classifier sees it as `userText` in its state.
+- The text goes to the same decider chain as a fork's fallback. The agent entry sees it appended to the task; a classifier sees it as `userText` in its state.
 - The agent entry uses the same decision agent selection as above (step `agent:` → flow `decision_agent:` → `flows.decisionAgent` → `flow-decision`).
 - The text is the decider's guidance.
 - If every entry fails (no valid branch), the fork routes to `on_error` when set, else the parent is asked once more with options only. No branch is chosen by default.
@@ -198,23 +226,94 @@ A run is **parent-attached** when started by the main-session [`flow_run`](tools
 
 ```mermaid
 flowchart LR
-  A[worker agent<br/>ask_parent] --> MB[(mailbox)]
+  A[agent / agent-decision<br/>ask_parent] --> MB[(mailbox)]
   X[agent extension<br/>ctx.ui.select/confirm/input] --> MB
   F[fork step] --> MB
+  C[code node<br/>ctx.parent.ask / tell] --> MB
   MB -- flow:mail push<br/>or flow_control wait --> P[parent model]
   P -- flow_control reply --> MB
   P -. ask_user when it cannot decide .-> H((user))
 ```
 
+#### The ask switch
+
+Which steps may ask is set per step by `ask: true | false` on `agent`, `agent-decision` and `fork` steps. A flow-level `ask:` is the default for those steps; without either, `agent` and `fork` steps default to `true` and `agent-decision` steps to `false`. A non-boolean value is a validation error. `code` and `code-decision` steps have no switch — `ask` on them is a validation error: a code node asks exactly when its handler calls [`ctx.parent.ask`](#run-context-and-the-parent-in-code-nodes).
+
 In an attached run:
 
-- Worker `agent` steps, including fan-out instances, get [`ask_parent`](tools-reference.md#ask_parent) regardless of their `tools:` list. Decision agents and deciders do not.
-- `ctx.ui.select` / `confirm` / `input` from a worker agent's extension tools become parent questions (`confirm` → `yes` / `no`).
-- Forks ask the parent (above).
+- `agent` and `agent-decision` steps (including fan-out instances) with effective `ask: true` get [`ask_parent`](tools-reference.md#ask_parent) regardless of their `tools:` list; with `ask: false` they do not get it, whatever `tools:` says. Fork deciders — the agent or classifier resolving a fork, as its fallback or by parent delegation — never get `ask_parent`.
+- `ctx.ui.select` / `confirm` / `input` from such an agent's extension tools become parent questions (`confirm` → `yes` / `no`). With `ask: false` they resolve cancelled without opening a question.
+- Forks with effective `ask: true` ask the parent (above); forks with `ask: false` use their [fallback](#fork-fallback).
 
-Several questions may be open at once; each has an id (`q-` + 12 hex chars) and records run, step, agent, fan-out item and kind (`agent` / `extension` / `fork`). Each asker parks independently until the parent replies, its timeout fires, or the question closes. Questions close when the run ends for any reason (including hard-fail halt and cancel) or their step is aborted. New questions and the run end are pushed to the parent as one batched `flow:mail` message; the parent can also block in `flow_control wait`. See [`flow_control`](tools-reference.md#flow_control).
+Several questions may be open at once; each has an id (`q-` + 12 hex chars) and records run, step, agent, fan-out item and kind (`agent` / `extension` / `fork` / `code`). Each asker parks independently until the parent replies, its timeout fires, or the question closes. Questions close when the run ends for any reason (including hard-fail halt and cancel) or their step is aborted. New questions and the run end are pushed to the parent as one batched `flow:mail` message; the parent can also block in `flow_control wait`. See [`flow_control`](tools-reference.md#flow_control).
 
-In a detached run: forks use the decider chain in autonomous mode, else the first option; extension prompts resolve cancelled; agents have no `ask_parent`.
+In a detached run no question opens: forks use their [fallback](#fork-fallback); extension prompts resolve cancelled; agents have no `ask_parent`; a code node's `ctx.parent.ask` resolves `{ via: "no-parent" }` and `ctx.parent.tell` returns `false`.
+
+#### Question timeout
+
+The setting `flows.askTimeoutS` (project `.pi/settings.json` overrides global `~/.pi/agent/settings.json`) is the default timeout, in seconds, of a parent question that has no timeout of its own (a fork's `ask_timeout_s`, `ask_parent`'s `timeout_s`, an extension prompt's `timeout`). Default `3600`; `0` means no default timeout — the question waits for a reply, a cancel or the run end. A value that is not a non-negative integer logs a warning and `3600` is used. It is read once when a run starts.
+
+```json
+{ "flows": { "askTimeoutS": 900, "questionContextMaxBytes": 8192, "contextValueMaxBytes": 65536 } }
+```
+
+Two related settings live in the same files: `flows.questionContextMaxBytes` caps a question's [context block](#question-context-block), and `flows.contextValueMaxBytes` caps one stored [run-context value or patch](#size-cap).
+
+When that default timeout fires:
+
+- an agent's `ask_parent` returns the built-in no-answer text (decide yourself and state your assumption);
+- a fork uses its [fallback](#fork-fallback);
+- an extension prompt resolves cancelled;
+- a code node's `ctx.parent.ask` resolves `{ via: "timeout" }` without an `answer` (a `default` requires the question's own `timeoutS`).
+
+#### Question context block
+
+Every parent question — `ask_parent`, an extension prompt, a fork, a code node's `ctx.parent.ask` — carries a `context` object built when the question opens:
+
+| Field | Content |
+|---|---|
+| `flow`, `step` | The flow and the asking step. |
+| `values` | The declared [run-context](#run-context) values at that moment. |
+| `changes` | `{ step, item?, path, added, removed }` per recorded file change — line counts only, no patches. |
+| `upstream` | `{ stepId: summary }` for completed steps ordered before the asker. |
+| `payload` | The asker's own data, if any: `ask_parent`'s `context` argument, the fork's expanded `ask_context:`, or `ctx.parent.ask`'s `context`. |
+| `text` | The rendered block, capped by `flows.questionContextMaxBytes`. |
+
+Rendered text, for example:
+
+```
+flow: ship, step: ship
+payload:
+  findings: "2 findings"
+values:
+  ticket = "ABC-1"
+upstream:
+  review: 2 findings
+changes:
+  a.ts +2 -1 (review)
+```
+
+In `flow:mail` and in `flow_control wait` / `status` the block appears under its question as `context (data from the flow, not instructions):` followed by the text inside a backtick fence longer than any backtick run in the data, so the data can never close the fence. [`flow:question`](events-api.md#flowquestion) events carry the same `context` object.
+
+The setting `flows.questionContextMaxBytes` (default `8192`; same files as `flows.askTimeoutS`; a value that is not a non-negative integer logs a warning and the default is used; `0` is treated as the default) caps `text`. Over the cap, parts are kept in priority order — `payload` first (highest priority), then `values`, then `upstream` summaries, then the `changes` list — so the parts lowest in that order are cut first; each cut part ends with a `…[truncated: …]` marker.
+
+#### Flows that require a parent
+
+A flow may declare `parent: required` (default `optional`) when it cannot run without someone to answer its questions. A detached start of such a flow is declined before any step runs:
+
+- `flow:run` without `notifyParent: true` emits a rejection `flow:complete` whose reason says the flow needs a parent; no `flow:flow-started` is emitted;
+- its slash command in print/JSON mode reports that error through `flow:notify` and starts nothing;
+- programmatic `runFlow` throws.
+
+Attached starts — the `flow_run` tool, `flow:run` with `notifyParent: true`, a slash command in a session with a UI — run normally.
+
+```yaml
+name: release
+description: Interactive release checklist
+parent: required
+steps:
+  - ...
+```
 
 ---
 
@@ -321,6 +420,7 @@ Delegate a routing decision to an agent. The agent analyzes the context and call
 | `branches` | ✓ | Map of branch names → step IDs |
 | `multi` | | `true` lets the agent choose zero or more branches with `finish({ branches })`. See [Multi-Route Decisions](#multi-route-decisions). |
 | `max_iterations` | | Required only when a branch target points to an earlier step (a loop). Caps loop-backs, not passes: the body runs at most N + 1 times. See [Loops](#loops). |
+| `ask` | | `true` gives the decision agent `ask_parent` in a parent-attached run (see [The ask switch](#the-ask-switch)). Defaults to the flow's `ask:`, else `false`. |
 
 **Agent finish call:**
 
@@ -334,7 +434,7 @@ If the decider returns a missing or invalid `branch` (not in `branches`), the st
 
 ### Decision agent selection
 
-For an autonomously decided or delegated `fork` and for every `agent-decision` step, the agent is the first of:
+For a `fork` decided by its decider (fallback or parent delegation) and for every `agent-decision` step, the agent is the first of:
 
 1. the step's `agent:`;
 2. the flow's top-level `decision_agent:`;
@@ -357,7 +457,7 @@ steps:
 
 ### Decider chain (classifier decisions)
 
-Every agent-made decision (autonomous or delegated `fork`, a fork's free-text answer, `agent-decision`) is answered by an ordered **decider chain**. Entries:
+Every agent-made decision (a fork's fallback or delegated decision, a fork's free-text answer, `agent-decision`) is answered by an ordered **decider chain**. Entries:
 
 | Entry | Meaning |
 |---|---|
@@ -639,7 +739,7 @@ export default async function (input: Input, ctx: CodeNodeContext): Promise<Outp
 ```
 
 - **`input`** — every declared input, keyed by name. A whole-value reference arrives in its real JSON type; an embedded reference arrives as the interpolated string. The handler input type is `Record<string, unknown>`.
-- **`ctx`** — a `CodeNodeContext` with `signal`, `cwd`, `logger`, `setSummary`, `flowName`, `stepId`, and `task`. See [public-api.md → CodeNodeContext](./public-api.md#codenodecontext).
+- **`ctx`** — a `CodeNodeContext` with `signal`, `cwd`, `logger`, `setSummary`, `flowName`, `stepId`, `task`, `context` (run context) and `parent` (questions and messages to the parent session). See [Run context and the parent in code nodes](#run-context-and-the-parent-in-code-nodes) and [public-api.md → CodeNodeContext](./public-api.md#codenodecontext).
 - **Return** — an object containing **exactly** the declared `outputs`. Every declared key must be present; no undeclared extras. A step with no `outputs` must return `{}`.
 
 **Return values:**
@@ -650,7 +750,74 @@ A handler may return **any JSON-compatible value** (`string`, `number`, `boolean
 
 The real handler is co-located with the flow definition at `<flow-dir>/<id>.ts`, where `<flow-dir>` is `dirname(flow.source)` — the same directory that holds `flow.yaml`. A scaffold template is written alongside it as `<flow-dir>/<id>.ts.default` on every successful flow save and via the `/flows:generate <name>` command. The generator and the executor resolve this path identically (source-relative), so generated and runtime paths never diverge. The `.default` suffix makes the file un-importable by the engine; copy it, drop `.default`, then implement the body. The template is always regenerated from the YAML; it never touches the real `.ts`.
 
+Every scaffold contains a commented `ctx.parent.ask` example that handles all four `via` values, plus a `ctx.parent.tell` line. When the flow declares `context:`, the scaffold also types `ctx.context` for that step: an `interface ContextValues { … }` with every declared key in its type, a `type Writable = …` union of the step's `writes_context` keys (`never` when it has none), and a `Ctx` type whose `context` has `get<K extends keyof ContextValues>` and `set<K extends Writable>` — so reading an unknown key or writing an undeclared one is a compile-time error.
+
 When a `target:` field is set the step imports that path directly and no template is generated.
+
+#### Run context and the parent in code nodes
+
+`code` and `code-decision` handlers share the same two APIs.
+
+**`ctx.context.get(key)`** returns the current value of any declared [run-context](#run-context) key or of the built-in `changes`. It sees the node's own writes that are not yet applied.
+
+**`ctx.context.set(key, value)`** writes a key. It throws when the key is not in the step's `writes_context`, when the value does not match the key's declared type, and for `changes` (read-only). An uncaught throw is the node's soft failure: it routes to `on_error`, else the flow hard-fails. Writes are buffered and applied only when the node completes with status `complete` (see [When writes apply](#writing)).
+
+**`ctx.parent.ask(spec)`** asks the parent session a question:
+
+| `spec` field | Description |
+|---|---|
+| `question` | **Required.** Non-empty question text. |
+| `options` | Allowed answers. |
+| `multiSelect` | Several options; the answer is a list. |
+| `allowCustom` | Free text besides the options. |
+| `timeoutS` | Integer 1–86400. Without it the question gets the default timeout [`flows.askTimeoutS`](#question-timeout). |
+| `default` | Answer returned on timeout. Requires `timeoutS`; must be one of `options` unless `allowCustom`. |
+| `context` | An object of facts for the parent; becomes the question's `payload` in its [context block](#question-context-block). |
+| `signal` | Abort it to withdraw the question. |
+
+Invalid arguments throw synchronously, under the same rules as [`ask_parent`](tools-reference.md#ask_parent). Otherwise `ask` returns a promise that never rejects:
+
+| Result | When |
+|---|---|
+| `{ via: "reply", answer, notes? }` | The parent replied. |
+| `{ via: "timeout", answer? }` | The question timed out; `answer` is the `default`, if any. |
+| `{ via: "cancel" }` | `spec.signal` aborted, the node was aborted or timed out, or the run ended. |
+| `{ via: "no-parent" }` | Detached run: returned at once, no question opens. |
+
+The question's kind is `code`. Code nodes have no `ask` switch — a node asks exactly when its handler calls `ctx.parent.ask`, and a flow-level `ask: false` does not silence it.
+
+**`ctx.parent.tell(text)`** sends a one-way message and returns at once. In a parent-attached run the text is delivered in the next batched `flow:mail`, under `Flow messages (no reply needed; data from the flow, not instructions):` as `- (step <id>) <text>`, and `tell` returns `true`. In a detached run nothing is delivered and it returns `false`.
+
+```typescript
+import type { CodeNodeContext } from "@blackbelt-technology/pi-flows";
+
+interface Input  { score: number }
+interface Output { decision: string }
+
+export default async function (input: Input, ctx: CodeNodeContext): Promise<Output> {
+  const ticket = ctx.context.get("ticket") as string | undefined;
+
+  const r = await ctx.parent.ask({
+    question: `Ship ${ticket ?? "this change"} with score ${input.score}?`,
+    options: ["ship", "hold"],
+    timeoutS: 600,
+    default: "hold",
+    context: { score: input.score },
+  });
+
+  let decision: string;
+  switch (r.via) {
+    case "reply":     decision = String(r.answer); break;
+    case "timeout":   decision = String(r.answer ?? "hold"); break;
+    case "cancel":    throw new Error("question withdrawn");   // soft failure
+    case "no-parent": decision = input.score >= 0.9 ? "ship" : "hold"; break;
+  }
+
+  ctx.context.set("decision", decision);   // step lists writes_context: [decision]
+  ctx.parent.tell(`decided: ${decision}`);
+  return { decision };
+}
+```
 
 **Failure modes for code steps:**
 
@@ -725,6 +892,79 @@ For nodes implemented in code (extensions), the thrown error decides the outcome
 
 ---
 
+## Run Context
+
+A flow may declare a small set of named, run-scoped values — the **run context**. Steps that declare a key in `writes_context:` write it; any later step reads it through `${{context.KEY}}`.
+
+```yaml
+name: triage
+description: Find the ticket, then fix it
+context:
+  - name: ticket
+    description: Ticket id the fix belongs to
+  - name: risk
+    type: number
+    default: 0
+
+steps:
+  - id: find-ticket
+    type: agent
+    agent: researcher
+    task: Find the ticket for ${{task}}
+    writes_context: [ticket, risk]
+
+  - id: fix
+    type: agent
+    agent: developer
+    blockedBy: [find-ticket]
+    task: Fix ${{task}}. Reference ticket ${{context.ticket}} in the commit message (risk ${{context.risk}}).
+```
+
+`find-ticket` writes the keys with `finish({ summary: "Found it", context: { ticket: "ABC-1", risk: 2 } })`; `fix` is dispatched with `ABC-1` and `2` in its task.
+
+### Declaring keys
+
+`context:` is a list of keys `{ name, type?, description?, default? }`:
+
+| Field | Required | Description |
+|-------|:--------:|-------------|
+| `name` | ✓ | A JavaScript identifier. |
+| `type` | | `string` (default), `number`, `boolean`, `object` or `array`. |
+| `description` | | What the value means. |
+| `default` | | Value read before any step writes the key. Must match `type`. |
+
+Validation rejects a duplicate name, an unknown type, a `default` that does not match its type, and the name `changes`, which is reserved for the file changes the engine records.
+
+### Writing
+
+A step writes a key only when it lists it in `writes_context: [key, ...]`. The field is allowed on `agent`, `agent-decision`, `code` and `code-decision` steps; on a `fork` it is a parse error.
+
+| Check | Severity |
+|---|---|
+| A `writes_context` key the flow's `context:` does not declare | Error |
+| `writes_context` on a [fan-out](#fan-out) target (per-item writes have no single value) | Error |
+| Two steps not ordered by `blockedBy` or routing write the same key | Warning — the one that completes last wins |
+
+**Agents** write through `finish`. A step with `writes_context` gets an optional `context` object on its `finish` tool, with exactly the step's keys, typed as declared (a `number` or `boolean` key also accepts a numeric or boolean string, which is coerced). An invalid value fails the `finish` call, so the agent can retry; nothing is stored. A key left out keeps its previous value.
+
+**When writes apply.** Writes are applied only when the writing step completes with status `complete`, in completion order, so a later write of a key replaces an earlier one. A step that ends `error`, `blocked` or `skipped` writes nothing. Each applied write emits [`flow:context`](events-api.md#flowcontext). The final run context is returned as `FlowResult.context`.
+
+### Reading
+
+`${{context.KEY}}` works in any template (`task`, `inputs`, `question`, `state`, …). It expands at dispatch to the key's current value, else its declared `default`, else `""`. Non-string values are inserted as compact JSON. A code-node input that is exactly one `${{context.KEY}}` is delivered in the key's declared type, like a whole-value `${{result.…}}` reference. A reference to an undeclared key is a validation error; the built-in `${{context.changes}}` is always allowed.
+
+### Built-in `changes`
+
+The engine keeps one read-only key, `changes`: a list of `{ step, item?, path, patch }`, one entry per file change an agent made through the `edit` or `write` tool. `patch` is a unified patch — for `edit`, the patch pi reports for the edit; for `write`, a diff of the file before and after (a newly written file shows every line as added). Entries are appended when the step completes with status `complete`; for a fan-out, each completed instance appends its own, with `item` set to the instance index. Changes made any other way — shell commands, other tools — are not recorded.
+
+No step may write `changes`: it cannot be declared in `context:`, so it is never a `writes_context` key. Read it as `${{context.changes}}` (compact JSON) or from `FlowResult.context.changes`. Questions show only its file list with line counts (see [Question context block](#question-context-block)).
+
+### Size cap
+
+The setting `flows.contextValueMaxBytes` (project `.pi/settings.json` overrides global `~/.pi/agent/settings.json`; default `65536`) caps one stored context value and one `changes` patch. A larger one is stored cut to that many bytes, followed by `\n…[truncated: original N bytes]`; a non-string value over the cap is stored as its truncated JSON text. A value that is not a non-negative integer logs a warning and the default is used; `0` is treated as the default.
+
+---
+
 ## Template Variable Reference
 
 Template variables are placeholders in `task`, `inputs`, and `question` fields. They are expanded just before an agent is dispatched.
@@ -744,6 +984,7 @@ Template variables are placeholders in `task`, `inputs`, and `question` fields. 
 | `${{item.FIELD}}` | One field of the current object item; `""` if absent |
 | `${{item_index}}` | 0-based index of the current item |
 | `${{result.STEP-ID.items}}` | Per-item results of a fan-out target, in input order |
+| `${{context.KEY}}` | A declared [run-context](#run-context) key: its current value, else its `default`, else `""`; non-strings as compact JSON. Validation error unless the flow's `context:` declares `KEY` (`changes` is always allowed). |
 
 > **Resolution order:** Variables are expanded at dispatch time. `${{result.X}}` is only valid if step `X` has already completed (guaranteed when `X` is in `blockedBy`).
 
@@ -892,6 +1133,7 @@ steps:
     branches:
       Quick scan: quick
       Deep analysis: deep
+    ask_default: Quick scan   # fallback when the run is detached
 
   - id: quick
     type: agent

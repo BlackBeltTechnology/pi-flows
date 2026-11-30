@@ -614,6 +614,9 @@ export function validateFlowContent(
     if (fan && br) for (const l of Object.keys(fan)) if (br[l]) fanoutTargets.add(br[l]);
   }
 
+  const contextKeys = new Set((flow.context ?? []).map((k) => k.name));
+  validateContextWrites(flow, idx, diagnostics, contextKeys, fanoutTargets, orderedBefore);
+
   /** Declared output names for a referenced step, or null when not statically knowable. */
   const declaredOutputsOf = (refStepId: string): Set<string> | null => {
     const refStep = flow.steps.find(st => st.id === refStepId);
@@ -636,6 +639,10 @@ export function validateFlowContent(
     if (stepTask) templateStrings.push({ tpl: stepTask, prop: "task" });
     const stepQuestion = (step as { question?: string }).question;
     if (typeof stepQuestion === "string") templateStrings.push({ tpl: stepQuestion, prop: "question" });
+    const askContext = (step as { ask_context?: Record<string, string> }).ask_context;
+    if (askContext) {
+      for (const [key, val] of Object.entries(askContext)) templateStrings.push({ tpl: val, prop: `ask_context.${key}` });
+    }
     const stepState = (step as { state?: Record<string, string> }).state;
     if (stepState) {
       for (const [key, val] of Object.entries(stepState)) {
@@ -688,6 +695,19 @@ export function validateFlowContent(
 
     for (const { tpl, prop } of templateStrings) {
       const line = stepPropLine(idx, step.id, prop) || stepLine(idx, step.id);
+      // Run context (change: flow-context-and-parent-asks): a declared key or the built-in `changes`.
+      for (const m of tpl.matchAll(/\$\{\{context\.([\w]+)\}\}/g)) {
+        if (m[1] !== "changes" && !contextKeys.has(m[1])) {
+          diagnostics.push({
+            line,
+            severity: "error",
+            message: `Step "${step.id}" references context.${m[1]}, which the flow does not declare`,
+            suggestion: contextKeys.size > 0
+              ? `Declared context keys: ${[...contextKeys].join(", ")} (and the built-in changes)`
+              : `Declare it under the flow's context: list`,
+          });
+        }
+      }
       // Match both ${{result.X}} and ${{result.X.field}} (runtime resolver forms).
       const refs = tpl.matchAll(/\$\{\{result\.([\w-]+)(?:\.([\w]+))?\}\}/g);
       for (const m of refs) {
@@ -815,6 +835,24 @@ export function validateFlowContent(
     }
   }
 
+  // 4f2. A fork that never asks must have a fallback (change: flow-context-and-parent-asks).
+  for (const step of flow.steps) {
+    if (step.stepType !== "fork") continue;
+    const s = step as ForkStep;
+    const never = s.ask ?? flow.ask ?? true;
+    if (never) continue;
+    const hasFallback = s.ask_default !== undefined || !!s.on_error || !!s.agent || !!s.decider?.entries?.length
+      || !!flow.decider?.entries?.length || !!flow.decision_agent;
+    if (!hasFallback) {
+      diagnostics.push({
+        line: stepPropLine(idx, s.id, "ask") || stepLine(idx, s.id),
+        severity: "error",
+        message: `Fork "${s.id}" has ask: false but no fallback — it can never get an answer`,
+        suggestion: "Add ask_default: <option>, an agent:/decider: to decide it, or on_error: <step>",
+      });
+    }
+  }
+
   // 4g. Multi decisions and fan-out branches (change: multi-route-decisions).
   validateMultiDecisions(flow, idx, diagnostics);
 
@@ -884,7 +922,7 @@ export function validateFlowContent(
 
   // ---- 5. Raw-line scans (template variables, deprecated syntax) ----------
 
-  const knownPrefixes = ["result", "input", "task", "loop", "item", "item_index"];
+  const knownPrefixes = ["result", "input", "task", "loop", "item", "item_index", "context"];
 
   // 5a. Primary syntax: ${{...}}
   for (let i = 0; i < lines.length; i++) {
@@ -1079,7 +1117,61 @@ function validateMultiDecisions(flow: FlowConfig, idx: LineIndex, diagnostics: D
  * (`on_error`/fork+decision branches/loop targets: source → target).
  * A reference `${{result.X}}` in step S is valid only when X is in orderedBefore[S].
  */
-function computeOrderedBefore(flow: FlowConfig): Map<string, Set<string>> {
+/**
+ * `writes_context` (change: flow-context-and-parent-asks): declared keys only,
+ * never on a fan-out target; two writers of one key not ordered by
+ * blockedBy/routing get a warning (last completion wins).
+ */
+function validateContextWrites(
+  flow: FlowConfig,
+  idx: LineIndex,
+  diagnostics: Diagnostic[],
+  contextKeys: Set<string>,
+  fanoutTargets: Set<string>,
+  orderedBefore: Map<string, Set<string>>,
+): void {
+  const writers = new Map<string, string[]>();
+  for (const step of flow.steps) {
+    const keys = (step as { writes_context?: string[] }).writes_context;
+    if (!keys?.length) continue;
+    const line = stepPropLine(idx, step.id, "writes_context") || stepLine(idx, step.id);
+    if (fanoutTargets.has(step.id)) {
+      diagnostics.push({
+        line, severity: "error",
+        message: `Step "${step.id}" is a fan-out target and cannot declare writes_context — per-item writes have no single value`,
+        suggestion: "Write the context from a step after the fan-out that reads ${{result.<id>.items}}",
+      });
+      continue;
+    }
+    for (const key of keys) {
+      if (!contextKeys.has(key)) {
+        diagnostics.push({
+          line, severity: "error",
+          message: `Step "${step.id}" writes context key "${key}", which the flow does not declare`,
+          suggestion: contextKeys.size > 0 ? `Declared context keys: ${[...contextKeys].join(", ")}` : "Declare it under the flow's context: list",
+        });
+        continue;
+      }
+      writers.set(key, [...(writers.get(key) ?? []), step.id]);
+    }
+  }
+  for (const [key, ids] of writers) {
+    for (let i = 0; i < ids.length; i++) {
+      for (let j = i + 1; j < ids.length; j++) {
+        const [a, b] = [ids[i], ids[j]];
+        if (orderedBefore.get(b)?.has(a) || orderedBefore.get(a)?.has(b)) continue;
+        diagnostics.push({
+          line: stepPropLine(idx, b, "writes_context") || stepLine(idx, b),
+          severity: "warning",
+          message: `Steps "${a}" and "${b}" both write context key "${key}" and are not ordered — the one that completes last wins`,
+          suggestion: `Order them with blockedBy, or write different keys`,
+        });
+      }
+    }
+  }
+}
+
+export function computeOrderedBefore(flow: FlowConfig): Map<string, Set<string>> {
   // pred[Y] = set of X where X is an immediate happens-before predecessor of Y.
   const pred = new Map<string, Set<string>>();
   const addEdge = (from: string, to: string) => {
