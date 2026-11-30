@@ -20,9 +20,10 @@ export function registerFlowRunTool(
     label: "flow_run",
     description:
       "Start a flow in the background as its orchestrator. Returns the runId at once. " +
-      "Questions from the flow's agents and forks come back to you (pushed as a message, or via flow_control wait); " +
-      "answer them with flow_control reply, escalating to the user with ask_user when you cannot decide. " +
-      "Use flow_control wait to wait for questions or the end (required in print mode, where no later turn may follow).",
+      "You are never interrupted: questions from the flow's agents, forks and code nodes wait in flow_control until you read them " +
+      "with flow_control status (snapshot) or flow_control wait (block for questions, notes or the end); " +
+      "answer with flow_control reply, escalating to the user with ask_user when you cannot decide. " +
+      "Unread questions time out and the flow continues on its fallback.",
     parameters: Type.Object({
       flow: Type.String({ description: "Flow command name, e.g. \"batch:apply\"" }),
       task: Type.Optional(Type.String({ description: "Task text for the flow" })),
@@ -46,7 +47,7 @@ export function registerFlowRunTool(
         return { content: [{ type: "text" as const, text: out.rejected }], details: { rejected: true }, isError: true };
       }
       return {
-        content: [{ type: "text" as const, text: `Started ${params.flow} (run ${out.runId}). Questions and the end will reach you; use flow_control wait/reply/status/cancel.` }],
+        content: [{ type: "text" as const, text: `Started ${params.flow} (run ${out.runId}). Questions wait in flow_control: read them with flow_control status or wait, answer with reply; cancel stops the run.` }],
         details: { runId: out.runId },
       };
     },

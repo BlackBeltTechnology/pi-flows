@@ -1,7 +1,7 @@
 # flow-session-control Specification
 
 ## Purpose
-Lets the parent session's model drive a flow like an orchestrator: start it, be notified of questions and the run's end, wait for either, answer questions, check status and cancel.
+Lets the parent session's model drive a flow like an orchestrator: start it, read its questions, notes and outcome when it chooses (`wait` or `status`; nothing is ever pushed into the session), answer questions and cancel.
 
 ## Requirements
 
@@ -23,60 +23,6 @@ The main session SHALL have a `flow_run` tool taking `flow` and optional `task` 
 #### Scenario: Invalid inputs
 - **WHEN** the parent calls `flow_run` with inputs that fail the flow's input schema
 - **THEN** the tool SHALL return an error result with the input diagnostic and no run SHALL start
-
-### Requirement: Unseen questions and the run end are pushed to the parent
-For a parent-attached run, when a question opens or the run ends and the parent is not blocked in `wait`, the engine SHALL deliver one visible message, built when sent, listing every open question not yet pushed or returned by `wait` (id, step, agent, item, options, delegation offer, timeout) and the unreported run outcome. Items within one second SHALL share a message; an empty batch SHALL send nothing. Delivery SHALL never interrupt a streaming parent and SHALL start a turn when it is idle.
-
-#### Scenario: Parent idle when a question opens
-- **WHEN** the parent is idle and an agent opens a question
-- **THEN** a turn SHALL start in the parent with a message containing the question and its id
-
-#### Scenario: Parallel questions batched
-- **WHEN** three agents open questions within one second
-- **THEN** the parent SHALL receive one message listing all three
-
-#### Scenario: Parent streaming
-- **WHEN** the parent is mid-turn and a question opens
-- **THEN** the message SHALL be delivered after the current turn, not injected into it
-
-#### Scenario: Run end pushed
-- **WHEN** a parent-attached run ends with status `error`
-- **THEN** the parent SHALL receive a message with the run's status and summary
-
-#### Scenario: Detached run
-- **WHEN** a detached run ends
-- **THEN** no message SHALL be pushed to the parent
-
-#### Scenario: Batch emptied before sending
-- **WHEN** a question opens and a `wait` returns it before the batch is sent
-- **THEN** no message SHALL be sent for it
-
-### Requirement: The parent waits with `flow_control wait`
-`flow_control {action: "wait"}` SHALL return at once with every open question no earlier `wait` returned and the run outcome if not yet returned by `wait`; otherwise it SHALL block until such an item appears or `timeout_s` passes (default 300 s, max 600 s). It SHALL return the run's progress and SHALL stop waiting when its tool call is aborted. While it blocks, nothing SHALL be pushed.
-
-#### Scenario: Wait returns on a question
-- **WHEN** the parent waits and an agent opens a question
-- **THEN** `wait` SHALL return that question and no push SHALL be sent for it
-
-#### Scenario: Pushed but unseen question
-- **WHEN** a question was pushed during the parent's current turn and the parent calls `wait` in that turn
-- **THEN** `wait` SHALL return that question at once
-
-#### Scenario: Question already returned by wait
-- **WHEN** a previous `wait` returned a still-open question and the parent waits again
-- **THEN** `wait` SHALL keep blocking until a new question, the run end or the timeout
-
-#### Scenario: Wait returns on run end
-- **WHEN** the parent waits and the run completes
-- **THEN** `wait` SHALL return the run's status and summary
-
-#### Scenario: Nothing to wait for
-- **WHEN** the parent waits with no active run and nothing unreported
-- **THEN** `wait` SHALL return at once saying there is nothing to wait for
-
-#### Scenario: Aborted wait
-- **WHEN** the parent's `wait` tool call is aborted
-- **THEN** `wait` SHALL return at once and the run SHALL keep going
 
 ### Requirement: The parent answers with `flow_control reply`
 `flow_control {action: "reply"}` SHALL accept one answer (`question_id`, `answer` as text or list, optional `notes`, optional `decide`) or several (`replies: [...]`), and report per question `answered`, `invalid` (with the reason and valid options) or `not_pending`. Each accepted answer SHALL resume its asker.
@@ -126,3 +72,60 @@ The engine SHALL emit `flow:question` when a question opens (runId, `question_id
 #### Scenario: Interrupted run
 - **WHEN** a run is interrupted by session close with a question open and the session resumes
 - **THEN** reconciliation SHALL persist a `flow:answer` with `via: "cancel"` for it before the run's terminal record
+
+### Requirement: The engine never messages the parent session
+For any run, attached or detached, the engine SHALL NOT send a message into the parent session for an opened question, a `ctx.parent.tell` note or the run end. Questions, notes and the outcome SHALL stay stored until the parent reads them through `flow_control`.
+
+#### Scenario: Parent idle when a question opens
+- **WHEN** the parent is idle and an agent of an attached run opens a question
+- **THEN** no message SHALL be sent to the parent session and no turn SHALL start, and the question SHALL be listed by `flow_control status`
+
+#### Scenario: Run end
+- **WHEN** an attached run ends without asking anything
+- **THEN** no message SHALL be sent to the parent session, and the next `flow_control wait` SHALL return the outcome
+
+#### Scenario: Nobody queries
+- **WHEN** an attached run's question is never read and its timeout passes
+- **THEN** it SHALL close with `via: "timeout"` and the asker SHALL continue on its fallback
+
+### Requirement: `flow_control status` is a read-only snapshot
+`flow_control {action: "status"}` SHALL list the active attached run, its node statuses, its open questions and its notes not yet returned by `wait`. With no active run it SHALL report the last run's outcome when one is recorded. It SHALL NOT mark anything as seen by `wait`.
+
+#### Scenario: Status shows notes
+- **WHEN** a code node called `tell("halfway")` and the parent calls `status`
+- **THEN** the result SHALL contain "halfway", and a following `wait` SHALL still return that note
+
+#### Scenario: Status after the run ended
+- **WHEN** the attached run ended with status `error` and the parent calls `status`
+- **THEN** the result SHALL contain the run's status and summary
+
+### Requirement: The parent reads the mailbox with `flow_control wait`
+`flow_control {action: "wait"}` SHALL return at once with every open question no earlier `wait` returned, every `ctx.parent.tell` note no earlier `wait` returned, and the run outcome if not yet returned by `wait`; otherwise it SHALL block until such an item appears or `timeout_s` passes (default 300 s, max 600 s). It SHALL return the run's progress and SHALL stop waiting when its tool call is aborted.
+
+#### Scenario: Wait returns on a question
+- **WHEN** the parent waits and an agent opens a question
+- **THEN** `wait` SHALL return that question
+
+#### Scenario: Wait returns on a note
+- **WHEN** the parent waits and a code node calls `tell("done 3/5")`
+- **THEN** `wait` SHALL return that note
+
+#### Scenario: Question opened before the wait
+- **WHEN** a question opened while the parent was not waiting and the parent then calls `wait`
+- **THEN** `wait` SHALL return that question at once
+
+#### Scenario: Question already returned by wait
+- **WHEN** a previous `wait` returned a still-open question and the parent waits again
+- **THEN** `wait` SHALL keep blocking until a new question, a new note, the run end or the timeout
+
+#### Scenario: Wait returns on run end
+- **WHEN** the parent waits and the run completes
+- **THEN** `wait` SHALL return the run's status and summary
+
+#### Scenario: Nothing to wait for
+- **WHEN** the parent waits with no active run and nothing unreported
+- **THEN** `wait` SHALL return at once saying there is nothing to wait for
+
+#### Scenario: Aborted wait
+- **WHEN** the parent's `wait` tool call is aborted
+- **THEN** `wait` SHALL return at once and the run SHALL keep going

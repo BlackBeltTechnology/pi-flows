@@ -4,8 +4,9 @@
 // Questions from worker agents (`ask_parent`), agent extension prompts
 // (`ctx.ui.*`) and fork steps park here until the parent replies through
 // `flow_control`, a timeout fires, or the asker can no longer continue. New
-// questions and the run end are announced: a blocked `wait` is woken, otherwise
-// a 1 s batch is pushed to the parent. See change: add-flow-parent-mailbox.
+// questions, `tell` notes and the run end wake a blocked `wait`; nothing is ever
+// pushed into the parent session — the parent reads with `flow_control`.
+// See change: add-flow-parent-mailbox, parent-mailbox-pull-only.
 // ---------------------------------------------------------------------------
 
 import { fenceData, type QuestionContext } from "./question-context.js";
@@ -72,6 +73,8 @@ export interface RunOutcome {
 
 export interface WaitResult {
   questions: OpenQuestion[];
+  /** `tell` notes no earlier wait returned, oldest first. */
+  notes: FlowNote[];
   outcome?: RunOutcome;
   /** Every still-open question (including ones returned earlier). */
   open: OpenQuestion[];
@@ -85,8 +88,6 @@ export interface WaitResult {
 export interface MailboxHooks {
   onQuestion?: (q: OpenQuestion) => void;
   onAnswer?: (q: OpenQuestion, via: CloseVia) => void;
-  /** Deliver one batched message to the parent. */
-  push?: (text: string) => void;
 }
 
 interface Entry {
@@ -94,30 +95,25 @@ interface Entry {
   resolve: (r: QuestionResult) => void;
   timer?: ReturnType<typeof setTimeout>;
   detach?: () => void;
-  pushed: boolean;
   waitSeen: boolean;
 }
 
-export const PUSH_BATCH_MS = 1000;
 export const WAIT_DEFAULT_S = 300;
 export const WAIT_MAX_S = 600;
 
 export class FlowMailbox {
   private entries = new Map<string, Entry>();
-  /** `tell` messages not yet pushed (change: flow-context-and-parent-asks). */
+  /** `tell` notes no wait returned yet (change: flow-context-and-parent-asks). */
   private notes: FlowNote[] = [];
   private run: { runId: string; flowName: string } | null = null;
   private outcome: RunOutcome | null = null;
-  private outcomePushed = false;
   private outcomeWaitSeen = false;
-  private pushTimer: ReturnType<typeof setTimeout> | undefined;
   private waiter: (() => void) | null = null;
   /** Ends the blocked wait (dispose). */
   private stopWaiter: (() => void) | null = null;
 
   constructor(
     private hooks: MailboxHooks = {},
-    private batchMs = PUSH_BATCH_MS,
     /** `defaultTimeoutS()`: seconds for a question without its own timeout; 0 = none. */
     private opts: { defaultTimeoutS?: () => number } = {},
   ) {}
@@ -130,8 +126,8 @@ export class FlowMailbox {
   startRun(runId: string, flowName: string): void {
     this.run = { runId, flowName };
     this.outcome = null;
-    this.outcomePushed = false;
     this.outcomeWaitSeen = false;
+    this.notes = [];
   }
 
   /** Close the run's questions, then record and announce its outcome. */
@@ -139,7 +135,6 @@ export class FlowMailbox {
     this.closeRun(outcome.runId);
     if (this.run?.runId === outcome.runId) this.run = null;
     this.outcome = outcome;
-    this.outcomePushed = false;
     this.outcomeWaitSeen = false;
     this.announce();
   }
@@ -147,6 +142,16 @@ export class FlowMailbox {
   /** Close every open question of a run (`via: "cancel"`). */
   closeRun(runId: string): void {
     for (const e of [...this.entries.values()]) if (e.q.runId === runId) this.close(e, { via: "cancel" });
+  }
+
+  /** `tell` notes no wait returned yet; read-only (status). */
+  unseenNotes(): FlowNote[] {
+    return [...this.notes];
+  }
+
+  /** The last recorded run outcome, whether or not a wait returned it; read-only (status). */
+  get lastOutcome(): RunOutcome | null {
+    return this.outcome;
   }
 
   /** Open questions, oldest first. */
@@ -159,7 +164,7 @@ export class FlowMailbox {
     if (signal?.aborted) return Promise.resolve({ via: "cancel" });
     const q: OpenQuestion = { ...spec, question_id: `q-${randomUUID().replace(/-/g, "").slice(0, 12)}`, runId };
     return new Promise<QuestionResult>((resolve) => {
-      const entry: Entry = { q, resolve, pushed: false, waitSeen: false };
+      const entry: Entry = { q, resolve, waitSeen: false };
       this.entries.set(q.question_id, entry);
       const timeoutS = spec.timeoutS && spec.timeoutS > 0 ? spec.timeoutS : (this.opts.defaultTimeoutS?.() ?? 0);
       if (timeoutS > 0) {
@@ -188,11 +193,11 @@ export class FlowMailbox {
     return true;
   }
 
-  /** Queue a one-way message for the next batched push. False when the run is not attached. */
+  /** Store a one-way note for the parent's next wait. False when the run is not attached. */
   tell(runId: string, stepId: string, text: string): boolean {
     if (this.run?.runId !== runId) return false;
     this.notes.push({ runId, stepId, text });
-    safe(() => this.schedulePush());
+    safe(() => this.announce());
     return true;
   }
 
@@ -220,15 +225,17 @@ export class FlowMailbox {
     const take = (): WaitResult | null => {
       const questions = [...this.entries.values()].filter((e) => !e.waitSeen);
       const outcome = this.outcome && !this.outcomeWaitSeen ? this.outcome : undefined;
-      if (questions.length === 0 && !outcome) return null;
+      const notes = this.notes;
+      if (questions.length === 0 && !outcome && notes.length === 0) return null;
       for (const e of questions) e.waitSeen = true;
       if (outcome) this.outcomeWaitSeen = true;
-      return { questions: questions.map((e) => e.q), ...(outcome ? { outcome } : {}), open: this.open() };
+      this.notes = [];
+      return { questions: questions.map((e) => e.q), notes, ...(outcome ? { outcome } : {}), open: this.open() };
     };
     const now = take();
     if (now) return Promise.resolve(now);
-    if (!this.run) return Promise.resolve({ questions: [], open: this.open(), nothingToWait: true });
-    if (this.waiter) return Promise.resolve({ questions: [], open: this.open(), busy: true });
+    if (!this.run) return Promise.resolve({ questions: [], notes: [], open: this.open(), nothingToWait: true });
+    if (this.waiter) return Promise.resolve({ questions: [], notes: [], open: this.open(), busy: true });
 
     const requested = Number(opts.timeoutS ?? WAIT_DEFAULT_S);
     const timeoutS = Math.min(Math.max(Number.isFinite(requested) ? requested : WAIT_DEFAULT_S, 0), WAIT_MAX_S);
@@ -240,16 +247,14 @@ export class FlowMailbox {
         this.waiter = null;
         this.stopWaiter = null;
         resolve(r);
-        // Anything that arrived while we waited and was not taken is pushed now.
-        this.schedulePush();
       };
-      const onAbort = () => finish({ questions: [], open: this.open(), aborted: true });
+      const onAbort = () => finish({ questions: [], notes: [], open: this.open(), aborted: true });
       this.stopWaiter = onAbort;
       this.waiter = () => {
         const r = take();
         if (r) finish(r);
       };
-      const timer = setTimeout(() => finish({ questions: [], open: this.open(), timedOut: true }), timeoutS * 1000);
+      const timer = setTimeout(() => finish({ questions: [], notes: [], open: this.open(), timedOut: true }), timeoutS * 1000);
       if (opts.signal?.aborted) return onAbort();
       opts.signal?.addEventListener("abort", onAbort, { once: true });
     });
@@ -259,8 +264,6 @@ export class FlowMailbox {
   dispose(): void {
     for (const e of [...this.entries.values()]) this.close(e, { via: "cancel" });
     this.stopWaiter?.();
-    if (this.pushTimer) clearTimeout(this.pushTimer);
-    this.pushTimer = undefined;
   }
 
   // ── internals ──
@@ -274,32 +277,9 @@ export class FlowMailbox {
     safe(() => this.hooks.onAnswer?.(entry.q, result.via));
   }
 
+  /** Wake a blocked wait; nothing is pushed anywhere. */
   private announce(): void {
-    if (this.waiter) this.waiter();
-    else this.schedulePush();
-  }
-
-  private schedulePush(): void {
-    if (this.pushTimer || this.waiter || !this.hooks.push) return;
-    this.pushTimer = setTimeout(() => this.flush(), this.batchMs);
-    (this.pushTimer as { unref?: () => void }).unref?.();
-  }
-
-  private flush(): void {
-    this.pushTimer = undefined;
-    if (this.waiter) return;
-    const items = [...this.entries.values()].filter((e) => !e.pushed && !e.waitSeen);
-    const outcome = this.outcome && !this.outcomePushed && !this.outcomeWaitSeen ? this.outcome : undefined;
-    const notes = this.notes;
-    if (items.length === 0 && !outcome && notes.length === 0) return;
-    for (const e of items) e.pushed = true;
-    if (outcome) this.outcomePushed = true;
-    this.notes = [];
-    try {
-      this.hooks.push?.(renderMail(items.map((e) => e.q), outcome, notes));
-    } catch {
-      // Best-effort: a failed push must never break the run.
-    }
+    this.waiter?.();
   }
 }
 

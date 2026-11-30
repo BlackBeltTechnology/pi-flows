@@ -526,7 +526,7 @@ pi.events.on("flow:question", (data: {
 }) => { ... });
 ```
 
-Several questions may be open at once (parallel steps, fan-out instances, extension prompts). The `context` object is the same [question context block](flows.md#question-context-block) the parent sees in `flow:mail` and `flow_control`.
+Several questions may be open at once (parallel steps, fan-out instances, extension prompts). The `context` object is the same [question context block](flows.md#question-context-block) the parent sees in `flow_control` `wait` / `status`.
 
 ---
 
@@ -686,7 +686,7 @@ pi.events.emit("flow:run", { flowName: "my-flow" });
 
 **Payload:** `{ flowName: string; task?: string; inputs?: Record<string, unknown>; notifyParent?: boolean }`
 
-`notifyParent: true` makes the run [parent-attached](flows.md#parent-attached-runs): its questions and its end are pushed to the session that emitted the event, which answers with `flow_control`. Without it the run is detached and never asks anyone. The main-session [`flow_run`](tools-reference.md#flow_run) tool uses this same dispatch path with `notifyParent: true`.
+`notifyParent: true` makes the run [parent-attached](flows.md#parent-attached-runs): its questions, notes and outcome wait in the mailbox of the session that emitted the event, which reads and answers them with `flow_control` (nothing is sent into that session). Without it the run is detached and never asks anyone. The main-session [`flow_run`](tools-reference.md#flow_run) tool uses this same dispatch path with `notifyParent: true`.
 
 #### Dispatch is always observable
 

@@ -1,8 +1,8 @@
 /**
  * Code nodes: ctx.context and ctx.parent (change: flow-context-and-parent-asks).
  * Spec: run-context → "Code nodes read and write context"; flow-parent-questions
- * → "Code nodes ask the parent", "Code nodes send one-way messages to the
- * parent"; code-node → "Code node execution context" (modified).
+ * → "Code nodes ask the parent", "Code nodes leave one-way notes for the
+ * parent" (change: parent-mailbox-pull-only); code-node → "Code node execution context" (modified).
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseFlowYamlString } from "../extensions/flow-engine/flow-parser-yaml.js";
@@ -150,19 +150,34 @@ describe("ctx.parent.tell", () => {
     expect(r.tells).toEqual([]);
   });
 
-  it("Message batched: three tells in one window → one flow:mail with all three, in order", async () => {
-    vi.useFakeTimers();
-    const pushed: string[] = [];
-    const mb = new FlowMailbox({ push: (t) => pushed.push(t) }, 1000);
+  it("Notes read in order: three tells are stored and returned by wait, nothing is pushed", async () => {
+    const mb = new FlowMailbox();
     mb.startRun("r", "f");
     mb.tell("r", "c", "one");
     mb.tell("r", "c", "two");
     mb.tell("r", "c", "three");
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(pushed).toHaveLength(1);
-    const body = pushed[0];
-    expect(body.indexOf("one")).toBeLessThan(body.indexOf("two"));
-    expect(body.indexOf("two")).toBeLessThan(body.indexOf("three"));
-    expect(body).toContain("step c");
+    // status-style snapshot does not consume them
+    expect(mb.unseenNotes().map((n) => n.text)).toEqual(["one", "two", "three"]);
+    const w = await mb.wait({ timeoutS: 1 });
+    expect(w.notes.map((n) => n.text)).toEqual(["one", "two", "three"]);
+    expect(w.notes[0]).toMatchObject({ runId: "r", stepId: "c" });
+    expect(mb.unseenNotes()).toEqual([]);
+    mb.dispose();
+  });
+
+  it("A note wakes a blocked wait", async () => {
+    const mb = new FlowMailbox();
+    mb.startRun("r", "f");
+    const p = mb.wait({ timeoutS: 10 });
+    mb.tell("r", "c", "done 3/5");
+    const w = await p;
+    expect(w.timedOut).toBeUndefined();
+    expect(w.notes.map((n) => n.text)).toEqual(["done 3/5"]);
+    mb.dispose();
+  });
+
+  it("FlowMailbox has no push hook or batch timer any more", async () => {
+    const mod = await import("../extensions/flow-engine/flow-mailbox.js");
+    expect("PUSH_BATCH_MS" in mod).toBe(false);
   });
 });

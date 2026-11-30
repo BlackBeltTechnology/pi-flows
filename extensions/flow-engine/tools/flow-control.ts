@@ -31,9 +31,10 @@ export function registerFlowControlTool(
     label: "flow_control",
     description:
       "Drive the flow run you started with flow_run. Actions: " +
-      "wait {timeout_s?} — block until a new question or the run end (default 300 s, max 600 s); " +
+      "Nothing is ever pushed to you: questions, flow notes and the run end wait here until you read them. " +
+      "wait {timeout_s?} — return unseen questions, notes and the run end at once, else block until one arrives (default 300 s, max 600 s); " +
       "reply {question_id, answer, notes?, decide?} or {replies:[...]} — answer questions (answer may be a list for multi-select; decide:true delegates a fork to its decider); " +
-      "status — run, node statuses, open questions; cancel — stop the run.",
+      "status — run, node statuses, open questions, unread notes, or the last run's outcome (read-only); cancel — stop the run.",
     parameters: Type.Object({
       action: Type.Union([Type.Literal("wait"), Type.Literal("reply"), Type.Literal("status"), Type.Literal("cancel")]),
       timeout_s: Type.Optional(Type.Number()),
@@ -56,7 +57,7 @@ export function registerFlowControlTool(
           const r = await mailbox.wait({ timeoutS: params.timeout_s, signal });
           if (r.nothingToWait) return text("Nothing to wait for: no parent-attached run is active and nothing is unreported.", { nothingToWait: true, questions: [] });
           const lines: string[] = [];
-          if (r.questions.length || r.outcome) lines.push(renderMail(r.questions, r.outcome));
+          if (r.questions.length || r.notes.length || r.outcome) lines.push(renderMail(r.questions, r.outcome, r.notes));
           if (r.timedOut) lines.push("Wait timed out; the run keeps going.");
           if (r.aborted) lines.push("Wait stopped.");
           if (r.busy) lines.push("Another flow_control wait is already blocking; use that one.");
@@ -64,6 +65,7 @@ export function registerFlowControlTool(
           if (stillOpen.length) lines.push(`Still open (already shown):\n${stillOpen.map(describeQuestion).join("\n")}`);
           return text(lines.join("\n\n") || "No news.", {
             questions: r.questions,
+            notes: r.notes,
             ...(r.outcome ? { outcome: r.outcome } : {}),
             open: r.open,
             ...(r.timedOut ? { timedOut: true } : {}),
@@ -85,16 +87,23 @@ export function registerFlowControlTool(
           return text(summary, { outcomes });
         }
         case "status": {
-          if (!run) return text(NO_RUN, { questions: [] });
+          if (!run) {
+            const last = mailbox.lastOutcome;
+            const notes = mailbox.unseenNotes();
+            const extra = last || notes.length ? `\n\nLast run:\n${renderMail([], last ?? undefined, notes)}` : "";
+            return text(NO_RUN + extra, { questions: [], notes, ...(last ? { outcome: last } : {}) });
+          }
           const projected = projectRuns(deps.getSessionEntries()).filter((r) => r.flowRunId === run.runId);
           const nodes = projected[projected.length - 1]?.nodes ?? [];
           const questions = mailbox.open().filter((q) => q.runId === run.runId);
+          const notes = mailbox.unseenNotes().filter((n) => n.runId === run.runId);
           const lines = [
             `Run ${run.runId} (${run.flowName})`,
             ...nodes.map((n) => `- ${n.stepId}: ${n.status}${n.resultStatus ? ` (${n.resultStatus})` : ""}`),
             questions.length ? `Open questions:\n${questions.map(describeQuestion).join("\n")}` : "No open questions.",
+            ...(notes.length ? [renderMail([], undefined, notes)] : []),
           ];
-          return text(lines.join("\n"), { runId: run.runId, flowName: run.flowName, nodes, questions });
+          return text(lines.join("\n"), { runId: run.runId, flowName: run.flowName, nodes, questions, notes });
         }
         case "cancel": {
           if (!run) return text(NO_RUN, {});

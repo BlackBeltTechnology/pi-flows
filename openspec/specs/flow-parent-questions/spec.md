@@ -274,17 +274,6 @@ A code node asks exactly when its handler calls the ask API; code nodes have no 
 - **WHEN** a handler starts an ask, does other work, then awaits the promise
 - **THEN** the question SHALL be open during that work and the later await SHALL yield its result
 
-### Requirement: Code nodes send one-way messages to the parent
-A code handler SHALL have `ctx.parent.tell(text)`, which opens no question and returns at once. In a parent-attached run, the text SHALL be delivered to the parent in the next batched `flow:mail`, tagged with the run and step, and the call SHALL return `true`. Otherwise it SHALL deliver nothing and return `false`.
-
-#### Scenario: Message batched
-- **WHEN** a code node calls `tell` three times within one batching window
-- **THEN** the parent SHALL receive one `flow:mail` containing the three texts in order
-
-#### Scenario: Detached
-- **WHEN** a code node of a detached run calls `tell`
-- **THEN** it SHALL return `false` and nothing SHALL be delivered
-
 ### Requirement: `ask_parent` opens a question and waits for the answer
 The `ask_parent` tool SHALL take `question` and optional `options`, `multiSelect`, `allowCustom`, `timeout_s`, `default`, `context`. A call SHALL open a question and park the agent until it closes; the result SHALL be the answer text. Fork deciders SHALL never get `ask_parent`, whatever any `ask` switch says, because they often act on the parent's behalf and asking back would loop.
 
@@ -325,3 +314,14 @@ In a detached run no question SHALL open: forks SHALL resolve through their fall
 #### Scenario: Detached code ask
 - **WHEN** a code node of a detached run calls `ctx.parent.ask`
 - **THEN** the call SHALL resolve `{ via: "no-parent" }`
+
+### Requirement: Code nodes leave one-way notes for the parent
+A code handler SHALL have `ctx.parent.tell(text)`, which opens no question and returns at once. In a parent-attached run, the text SHALL be stored in the mailbox, tagged with the run and step, and returned by the parent's next `flow_control wait` (and listed by `flow_control status`); the call SHALL return `true`. Nothing SHALL be sent into the parent session. Otherwise it SHALL store nothing and return `false`.
+
+#### Scenario: Notes read in order
+- **WHEN** a code node calls `tell` three times and the parent then calls `flow_control wait`
+- **THEN** `wait` SHALL return the three texts in order, and no message SHALL have been sent to the parent session
+
+#### Scenario: Detached
+- **WHEN** a code node of a detached run calls `tell`
+- **THEN** it SHALL return `false` and nothing SHALL be stored

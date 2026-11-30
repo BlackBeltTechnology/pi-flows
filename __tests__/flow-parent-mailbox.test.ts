@@ -4,8 +4,10 @@
  *
  * Drives the REAL extension (`activate` → `session_start` → tools / events)
  * with real agent sessions on a scripted faux provider. The parent session is
- * the test: it calls `flow_run` / `flow_control` like the main model would and
- * reads what the engine pushes with `pi.sendMessage`.
+ * the test: it calls `flow_run` / `flow_control` like the main model would.
+ * The engine must never message the parent session (`pi.sendMessage`):
+ * questions, notes and the run end are read with `flow_control`
+ * (change: parent-mailbox-pull-only).
  *
  * Agents are scripted by task markers: `@@CALL <tool> <json>@@` makes the
  * agent call that tool; after a tool result the agent finishes with
@@ -72,11 +74,12 @@ async function boot(
     tick();
   });
   const of = (name: string) => events.filter((e) => e.name === name).map((e) => e.data);
-  const mail = () => host.sent.filter((s) => s.message?.customType === "flow:mail");
+  /** Everything the engine sent into the parent session — must stay empty. */
+  const sent = () => host.sent;
   const control = (params: any, signal?: AbortSignal) => host.callTool("flow_control", params, signal);
   const run = (params: any) => host.callTool("flow_run", params);
   const complete = () => until(() => of("flow:complete").length > 0, 15000).then(() => of("flow:complete")[0]);
-  return { host, parent, events, of, mail, control, run, until, complete };
+  return { host, parent, events, of, sent, control, run, until, complete };
 }
 
 const text = (r: any) => (r?.content ?? []).map((b: any) => b.text ?? "").join("");
@@ -132,6 +135,19 @@ describe("flow_run", () => {
   });
 });
 
+describe("flow_run text never promises a pushed message", () => {
+  it("description and result point to flow_control", async () => {
+    const t = await boot({ "t/plain": "name: p\ndescription: d\nsteps:\n  - id: s\n    type: agent\n    agent: worker\n    task: hi\n" }, { worker: agentMd("worker") });
+    const tool = t.host.tools.get("flow_run");
+    expect(tool.description).not.toMatch(/pushed|reach you/i);
+    expect(tool.description).toMatch(/flow_control (status|wait)/);
+    const r = await t.run({ flow: "t:plain", task: "go" });
+    expect(text(r)).not.toMatch(/reach you/i);
+    expect(text(r)).toMatch(/flow_control/);
+    await t.complete();
+  });
+});
+
 describe("flow:run typed inputs are a pre-start check", () => {
   it("a missing required input declines the dispatch with no flow-started", async () => {
     const t = await boot({ "t/in": "name: i\ndescription: d\ninputs:\n  ref: { type: string, required: true }\nsteps:\n  - id: s\n    type: agent\n    agent: worker\n    task: hi\n" }, { worker: agentMd("worker") });
@@ -146,17 +162,18 @@ describe("flow:run typed inputs are a pre-start check", () => {
 // ---- ask_parent ---------------------------------------------------------------
 
 describe("ask_parent", () => {
-  it("round trip: question pushed, parent replies, agent receives the answer, events in order", async () => {
+  it("round trip: question stored (never pushed), status lists it, parent replies, agent receives the answer", async () => {
     const { flows, agents } = oneAsk({ question: "Use v2 API?" });
     const t = await boot(flows, agents);
     const r = await t.run({ flow: "t:ask", task: "go" });
-    await t.until(() => t.mail().length === 1, 5000);
-    const push = t.mail()[0];
-    expect(push.options).toMatchObject({ deliverAs: "followUp", triggerTurn: true });
-    expect(push.message.display).toBe(true);
+    await t.until(() => t.of("flow:question").length === 1);
     const q = t.of("flow:question")[0];
     expect(q).toMatchObject({ runId: r.details.runId, stepId: "s", agent: "worker", question: "Use v2 API?" });
-    expect(String(push.message.content)).toContain(q.question_id);
+    await sleep(1300);
+    expect(t.sent()).toHaveLength(0);
+    const st = await t.control({ action: "status" });
+    expect(text(st)).toContain(q.question_id);
+    expect(text(st)).toContain("Use v2 API?");
 
     const rep = await t.control({ action: "reply", question_id: q.question_id, answer: "yes, v2" });
     expect(rep.details.outcomes).toEqual([{ question_id: q.question_id, outcome: "answered" }]);
@@ -254,16 +271,16 @@ describe("parallel questions", () => {
     ].join("\n") + "\n",
   };
 
-  it("two parallel asks: one batched push, distinct ids, independent resume, multi-reply", async () => {
+  it("two parallel asks: nothing pushed, distinct ids, one wait returns both, independent resume, multi-reply", async () => {
     const t = await boot(flows, { worker: agentMd("worker") });
     await t.run({ flow: "t:par", task: "go" });
     await t.until(() => t.of("flow:question").length === 2);
     await sleep(1300);
-    expect(t.mail()).toHaveLength(1);
+    expect(t.sent()).toHaveLength(0);
     const [qa, qb] = ["a", "b"].map((s) => t.of("flow:question").find((q) => q.stepId === s));
     expect(qa.question_id).not.toBe(qb.question_id);
-    expect(String(t.mail()[0].message.content)).toContain(qa.question_id);
-    expect(String(t.mail()[0].message.content)).toContain(qb.question_id);
+    const w = await t.control({ action: "wait", timeout_s: 1 });
+    expect(w.details.questions.map((q: any) => q.question_id).sort()).toEqual([qa.question_id, qb.question_id].sort());
 
     await t.control({ action: "reply", question_id: qb.question_id, answer: "B!" });
     await t.until(() => t.of("flow:answer").length === 1);
@@ -301,14 +318,14 @@ describe("parallel questions", () => {
 // ---- wait ---------------------------------------------------------------------
 
 describe("flow_control wait", () => {
-  it("returns a question that opens while waiting, and no push is sent for it", async () => {
+  it("returns a question that opens while waiting", async () => {
     const { flows, agents } = oneAsk({ question: "q" });
     const t = await boot(flows, agents);
     await t.run({ flow: "t:ask", task: "go" });
     const w = await t.control({ action: "wait", timeout_s: 10 });
     expect(w.details.questions).toHaveLength(1);
     await sleep(1300);
-    expect(t.mail()).toHaveLength(0);
+    expect(t.sent()).toHaveLength(0);
     // Returned by wait → does not end a later wait.
     const t0 = Date.now();
     const w2 = await t.control({ action: "wait", timeout_s: 1 });
@@ -322,11 +339,12 @@ describe("flow_control wait", () => {
     expect(w4.details.nothingToWait).toBe(true);
   });
 
-  it("returns a pushed-but-not-yet-waited question at once", async () => {
+  it("returns a question opened before the wait at once", async () => {
     const { flows, agents } = oneAsk({ question: "q" });
     const t = await boot(flows, agents);
     await t.run({ flow: "t:ask", task: "go" });
-    await t.until(() => t.mail().length === 1, 5000);
+    await t.until(() => t.of("flow:question").length === 1);
+    await sleep(1300);
     const t0 = Date.now();
     const w = await t.control({ action: "wait", timeout_s: 10 });
     expect(Date.now() - t0).toBeLessThan(500);
@@ -399,14 +417,14 @@ describe("cancel and scope", () => {
     expect(t.of("flow:answer")[0]).toMatchObject({ question_id: q[0].question_id, via: "cancel" });
   });
 
-  it("detached flow:run: no ask_parent, no question, no push; flow_control reports no attached run", async () => {
+  it("detached flow:run: no ask_parent, no question, nothing sent; flow_control reports no attached run", async () => {
     const { flows, agents } = oneAsk({ question: "q" });
     const t = await boot(flows, agents);
     await t.host.emit("flow:run", { flowName: "t:ask", task: "go" });
     const done = await t.complete();
     expect(done.results.s.summary).toMatch(/^ERR:ask_parent:/);
     expect(t.of("flow:question")).toHaveLength(0);
-    expect(t.mail()).toHaveLength(0);
+    expect(t.sent()).toHaveLength(0);
     const st = await t.control({ action: "status" });
     expect(text(st)).toMatch(/no parent-attached run/i);
   });
@@ -419,13 +437,38 @@ describe("cancel and scope", () => {
     await t.control({ action: "cancel" });
   });
 
-  it("a run end is pushed for attached runs only", async () => {
+  it("a run end is never pushed: status reports the last outcome, wait returns it once", async () => {
     const flows = { "t/plain": "name: p\ndescription: d\nsteps:\n  - id: s\n    type: agent\n    agent: worker\n    task: hi\n" };
     const t = await boot(flows, { worker: agentMd("worker") });
-    await t.run({ flow: "t:plain", task: "go" });
+    const r = await t.run({ flow: "t:plain", task: "go" });
     await t.complete();
-    await t.until(() => t.mail().length === 1, 4000);
-    expect(String(t.mail()[0].message.content)).toMatch(/success/);
+    await sleep(1300);
+    expect(t.sent()).toHaveLength(0);
+    const st = await t.control({ action: "status" });
+    expect(text(st)).toContain(r.details.runId);
+    expect(text(st)).toMatch(/ended: success/);
+    // status is read-only: wait still returns the outcome
+    const w = await t.control({ action: "wait", timeout_s: 5 });
+    expect(w.details.outcome?.status).toBe("success");
+  });
+
+  it("code-node notes: never pushed, listed by status without consuming, returned by wait", async () => {
+    const flows = { "t/tell": "name: tl\ndescription: d\nsteps:\n  - id: c\n    type: code\n  - id: s\n    type: agent\n    agent: worker\n    blockedBy: [c]\n    task: " + call("ask_parent", { question: "hold" }) + "\n" };
+    const t = await boot(flows, { worker: agentMd("worker") }, {}, {
+      "t/tell/c.ts": `export default async (_i: unknown, ctx: any) => { ctx.parent.tell("halfway"); ctx.parent.tell("almost"); return {}; };\n`,
+    });
+    await t.run({ flow: "t:tell", task: "go" });
+    await t.until(() => t.of("flow:question").length === 1);
+    await sleep(1300);
+    expect(t.sent()).toHaveLength(0);
+    const st = await t.control({ action: "status" });
+    expect(text(st)).toMatch(/halfway[\s\S]*almost/);
+    const w = await t.control({ action: "wait", timeout_s: 1 });
+    expect(w.details.notes.map((n: any) => n.text)).toEqual(["halfway", "almost"]);
+    expect(text(w)).toMatch(/halfway[\s\S]*almost/);
+    const st2 = await t.control({ action: "status" });
+    expect(text(st2)).not.toContain("halfway");
+    await t.control({ action: "cancel" });
   });
 });
 

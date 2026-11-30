@@ -41,7 +41,7 @@ describe("flows.askTimeoutS setting", () => {
 describe("mailbox default timeout", () => {
   it("closes a question without its own timeout after the default", async () => {
     vi.useFakeTimers();
-    const mb = new FlowMailbox({}, 1000, { defaultTimeoutS: () => 3600 });
+    const mb = new FlowMailbox({}, { defaultTimeoutS: () => 3600 });
     mb.startRun("r", "f");
     const p = mb.ask("r", spec);
     await vi.advanceTimersByTimeAsync(1800 * 1000);
@@ -52,7 +52,7 @@ describe("mailbox default timeout", () => {
 
   it("a question's own timeout wins over the default", async () => {
     vi.useFakeTimers();
-    const mb = new FlowMailbox({}, 1000, { defaultTimeoutS: () => 3600 });
+    const mb = new FlowMailbox({}, { defaultTimeoutS: () => 3600 });
     mb.startRun("r", "f");
     const p = mb.ask("r", { ...spec, timeoutS: 10, default: "d" });
     await vi.advanceTimersByTimeAsync(10 * 1000);
@@ -61,7 +61,7 @@ describe("mailbox default timeout", () => {
 
   it("Default timeout disabled: 0 leaves the question open", async () => {
     vi.useFakeTimers();
-    const mb = new FlowMailbox({}, 1000, { defaultTimeoutS: () => 0 });
+    const mb = new FlowMailbox({}, { defaultTimeoutS: () => 0 });
     mb.startRun("r", "f");
     void mb.ask("r", spec);
     await vi.advanceTimersByTimeAsync(10 * 3600 * 1000);
