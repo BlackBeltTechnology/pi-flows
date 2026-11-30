@@ -321,6 +321,10 @@ flowchart LR
   P[FlowRunOptions.parent<br/>runId + ask] --> MB[(FlowMailbox<br/>in FlowManager)]
   MB -- onQuestion/onAnswer --> OBS[observers<br/>EventEmitObserver emits + persists]
   MB -- new question / note / run end --> WK[wake blocked flow_control wait]
+  AS[flow:ask-session event /<br/>/flows:ask-session] --> ASK[FlowManager.askSession]
+  MB -- open questions --> ASK
+  ASK --> PS[post flow:ask message<br/>into parent session]
+  BR[flow:reply bus event] --> MB
   FS[flow_control wait / status] -- read --> MB
   FC[flow_control reply] --> MB -- resolve --> P
 ```
@@ -329,7 +333,9 @@ flowchart LR
 - **Parking.** Each question parks its asker independently; several may be open at once. Ids are `q-` + 12 hex chars of a UUID. A parked agent keeps its place in its wave.
 - **Default timeout.** A question without its own timeout closes after `flows.askTimeoutS` seconds (default 3600; `0` = none), read once when the run starts. Then `ask_parent` returns its no-answer text, a fork uses its fallback, and an extension prompt resolves cancelled. See [Question timeout](flows.md#question-timeout).
 - **Closing.** The run's questions close (`via: "cancel"`) when the run promise settles — before observers see `flow:complete` — and on `abort()`. The halt signal and step-abort signals close them earlier. A closed fork question ends the fork cancelled without an unhandled rejection.
-- **Pull-only.** The engine never sends a message into the parent session. Questions, `tell` notes and the run outcome stay stored until `flow_control` reads them; a new item wakes a blocked `wait`, otherwise nothing happens (a stopped or idle parent is never woken; an unread question times out). `wait` marks what it returns, so returned items never end a later wait; `status` marks nothing.
+- **Everything pulled; posting is person-triggered.** A new item wakes a blocked `wait`. The engine never posts into the parent session: questions, `tell` notes and the run outcome stay stored until `flow_control` (`status` / `wait`) reads them, so a run costs the parent no unrequested turn. An unanswered question times out.
+- **Ask session.** `flow:ask-session { question_id?, requestId? }` (dashboard "Ask session" button) and `/flows:ask-session [question_id]` (TUI) share `FlowManager.askSession(questionId?)`: it posts every open question, or only the named one, as one message each — `pi.sendMessage({ customType: "flow:ask", content, display: true }, { deliverAs: "followUp", triggerTurn: true })` (content rendered like `wait` output) — and returns the posted ids. Starts a turn when idle, never interrupts one. The event replies `flow:ask-session-result { posted, requestId? }`; the command notifies "No open flow questions." when nothing is posted. The model answers with `flow_control reply`.
+- **External replies.** `flow:reply` on the bus is applied like `flow_control reply` (same validation) and answered with `flow:reply-result`; first reply wins (person or model), a later one gets `not_pending`. `wait` marks what it returns, so returned items never end a later wait; `status` marks nothing.
 
 ### Lifecycle marker turn guard
 

@@ -609,6 +609,36 @@ export function activate(pi: ExtensionAPI) {
     await runFlowByName(data?.flowName, { task: data?.task, flowInput: data?.inputs, notifyParent: data?.notifyParent === true });
   });
 
+  // People answer a question from the dashboard: same path and validation as
+  // `flow_control reply`; first reply wins. Never messages the parent session.
+  // See change: flow-reply-event.
+  pi.events?.on("flow:reply", (data: any) => {
+    const question_id = String(data?.question_id ?? "");
+    const out = flowManager.mailbox.reply({
+      question_id,
+      answer: data?.answer,
+      ...(data?.notes !== undefined ? { notes: data.notes } : {}),
+      ...(data?.decide ? { decide: true } : {}),
+    });
+    pi.events.emit("flow:reply-result", { ...out, ...(data?.requestId !== undefined ? { requestId: data.requestId } : {}) });
+  });
+
+  // A person asks the session's model to answer open questions — the dashboard
+  // button emits the event, the TUI runs the command. Never automatic.
+  // See change: flow-ask-session.
+  pi.events?.on("flow:ask-session", (data: any) => {
+    const posted = flowManager.askSession(data?.question_id ? String(data.question_id) : undefined);
+    pi.events.emit("flow:ask-session-result", { posted, ...(data?.requestId !== undefined ? { requestId: data.requestId } : {}) });
+  });
+  pi.registerCommand("flows:ask-session", {
+    description: "Post open flow questions into this session so the model answers them (optional: a question id)",
+    handler: async (args: string, ctx: any) => {
+      const id = String(args ?? "").trim();
+      const posted = flowManager.askSession(id || undefined);
+      if (posted.length === 0) ctx?.ui?.notify?.(id ? `No open flow question ${id}.` : "No open flow questions.", "info");
+    },
+  });
+
   // ── Parent orchestration tools (change: add-flow-parent-mailbox) ──
   registerFlowRunTool(pi, {
     getFlow: (name) => { if (!flowManager.isRunning) init(pkgRoot, projectRoot); return flows.get(name); },

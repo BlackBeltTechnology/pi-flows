@@ -509,6 +509,7 @@ type QuestionResult =
 interface OpenQuestion extends QuestionSpec {
   question_id: string;                    // "q-" + 12 hex chars
   runId:       string;
+  expiresAt?:  number;                    // epoch ms; with timeoutS set to the effective timeout (incl. flows.askTimeoutS); both omitted when none
 }
 ```
 
@@ -561,7 +562,8 @@ interface FlowObserver {
   onContextWrite?(stepId: string, key: string, value: unknown): void;  // one per applied run-context write
   onFlowComplete?(result: FlowResult): void;
   onQuestion?(question: OpenQuestion): void;                                   // parent-attached run opened a question
-  onAnswer?(question: OpenQuestion, via: "reply" | "timeout" | "cancel"): void; // it closed
+  onAnswer?(question: OpenQuestion, via: "reply" | "timeout" | "cancel",
+            result?: QuestionResult): void;                                    // it closed; result = close result
 }
 ```
 
@@ -905,8 +907,9 @@ class FlowManager {
   start(options: {
     flow: FlowConfig; flowName: string; task: string;
     flowInput?: Record<string, unknown>;
-    attached?: boolean;                   // parent-attached: questions go to the parent session
+    attached?: boolean;                   // parent-attached: questions go to the parent's mailbox
   }): Promise<{ runId: string }>;
+  askSession(questionId?: string): string[]; // post open questions (or one) as flow:ask messages; returns posted ids
 }
 
 interface FlowManagerConfig {
@@ -922,7 +925,7 @@ interface FlowManagerConfig {
 }
 ```
 
-`start` with `attached: true` hands the engine `FlowRunOptions.parent` bound to `mailbox`. When the run settles, its open questions close (`via: "cancel"`) and its outcome is recorded for the parent **before** observers get `onFlowComplete`. Nothing is sent into the parent session: questions, `tell` notes and the outcome stay in the mailbox until the parent reads them with `flow_control`. `FlowMailbox` (`flow-mailbox.ts`, not re-exported from `index.js`; `new FlowMailbox(hooks?, opts?)` with `opts.defaultTimeoutS`) backs the `flow_control` tool: `ask(runId, spec, signal)`, `reply(input)`, `wait({ timeoutS, signal })` (its `WaitResult` carries `notes: FlowNote[]`), `open()`, `unseenNotes(): FlowNote[]` (read-only), getter `lastOutcome: RunOutcome | null`, `closeRun(runId)`. Notes reset on `startRun`.
+`start` with `attached: true` hands the engine `FlowRunOptions.parent` bound to `mailbox`. When the run settles, its open questions close (`via: "cancel"`) and its outcome is recorded for the parent **before** observers get `onFlowComplete`. Nothing is posted into the parent session automatically: questions, `tell` notes and the outcome stay in the mailbox until the parent reads them with `flow_control`. `askSession(questionId?)` (person-triggered: `flow:ask-session` event, `/flows:ask-session` command) posts every open question, or only the named one, as one visible `flow:ask` message each (`deliverAs: "followUp"`, `triggerTurn: true`) and returns the posted ids. `FlowMailbox` (`flow-mailbox.ts`, not re-exported from `index.js`; `new FlowMailbox(hooks?, opts?)` with `opts.defaultTimeoutS`; `MailboxHooks { onQuestion?(q); onAnswer?(q, via, result?) }`) backs the `flow_control` tool: `ask(runId, spec, signal)`, `reply(input)`, `wait({ timeoutS, signal })` (its `WaitResult` carries `notes: FlowNote[]`), `open()`, `unseenNotes(): FlowNote[]` (read-only), getter `lastOutcome: RunOutcome | null`, `closeRun(runId)`. Notes reset on `startRun`.
 
 ---
 

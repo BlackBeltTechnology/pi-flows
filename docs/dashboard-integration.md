@@ -146,11 +146,22 @@ This event fires from `FlowManager.onAgentComplete` (the fan-out point where all
 ```typescript
 // flow:question
 { question_id, runId, stepId, agent, item?, kind: "agent" | "extension" | "fork" | "code",
-  question, options?, multiSelect?, allowCustom?, canDecide?, timeoutS?, default? }
+  question, options?, multiSelect?, allowCustom?, canDecide?,
+  timeoutS?,   // effective timeout incl. flows.askTimeoutS default; omitted when none
+  expiresAt?,  // epoch ms; omitted when no timeout
+  default? }
 // flow:answer
-{ question_id, runId, stepId, agent, kind, via: "reply" | "timeout" | "cancel" }
+{ question_id, runId, stepId, agent, kind, via: "reply" | "timeout" | "cancel",
+  answer?,     // reply, or the default on timeout; omitted on decide
+  notes?, decide?: true }
 ```
-A `flow_question` without a matching `flow_answer` (same `question_id`) is still open — the dashboard can render the step as "waiting on parent" from that alone. The engine sends no message into the parent session: the parent model reads questions, notes and the run outcome from the mailbox with `flow_control` (`wait` / `status`). `flow:question` / `flow:answer` are the only question traffic the dashboard sees.
+A `flow_question` without a matching `flow_answer` (same `question_id`) is still open — the dashboard can render the step as "waiting on parent" from that alone. Persisted `flow_answer` entries carry `answer` / `notes` / `decide` too.
+
+The engine never posts into the parent session automatically: questions, `tell` notes and the run outcome stay stored; the parent model reads them with `flow_control` (`wait` / `status`).
+
+**"Ask session" button: `flow:ask-session` / `flow:ask-session-result`** (change `flow-ask-session`) — the dashboard emits `flow:ask-session { question_id?, requestId? }`; the engine (`FlowManager.askSession`, same handler as `/flows:ask-session [question_id]`) posts every open question, or only the named one, as one visible custom message `customType: "flow:ask"` (`display: true`, `deliverAs: "followUp"`, `triggerTurn: true`; content rendered like `wait` output) and emits `flow:ask-session-result { posted: string[], requestId? }`. Starts a turn when idle, never interrupts one; the model answers with `flow_control reply`. The dashboard sees each post as a normal session message. See [events-api](events-api.md#flowask-session--flowask-session-result).
+
+**Answering from the card: `flow:reply` / `flow:reply-result`** (change `flow-reply-event`) — the dashboard emits `flow:reply { question_id, answer?, notes?, decide?, requestId? }`; the engine applies it exactly like `flow_control reply` (same validation) and emits `flow:reply-result { question_id, outcome: "answered" | "invalid" | "not_pending", reason?, options?, requestId? }`. First reply wins (person or model); a later one gets `not_pending`. See [events-api](events-api.md#flowreply--flowreply-result).
 
 **Reconstruction is the dashboard's responsibility.** A branch in `pi-agent-dashboard/packages/shared/src/state-replay.ts` must:
 1. Extract and re-forward all `flow-event` entries (ordered by `seq`) from the session.

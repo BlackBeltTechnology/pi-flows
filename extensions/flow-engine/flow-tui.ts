@@ -17,7 +17,7 @@ import type {
   ItemRef,
 } from "./types.js";
 import type { FlowObserver } from "./flow-io.js";
-import type { CloseVia, OpenQuestion } from "./flow-mailbox.js";
+import type { CloseVia, OpenQuestion, QuestionResult } from "./flow-mailbox.js";
 import { FlowEventPersister, type OrphanedRun } from "./flow-persist.js";
 import type { FlowManager } from "./flow-manager.js";
 import { GridComponent } from "../flow-dashboard/grid-component.js";
@@ -784,8 +784,15 @@ export class EventEmitObserver implements FlowObserver {
     this.emit("flow:context", { stepId, key, value });
   }
 
-  onAnswer(q: OpenQuestion, via: CloseVia): void {
-    this.emit("flow:answer", { question_id: q.question_id, stepId: q.stepId, agent: q.agent, kind: q.kind, via });
+  onAnswer(q: OpenQuestion, via: CloseVia, result?: QuestionResult): void {
+    // answer / notes / decide: what closed it (change: flow-reply-event).
+    const r = result as { answer?: string | string[]; notes?: string; decide?: boolean } | undefined;
+    this.emit("flow:answer", {
+      question_id: q.question_id, stepId: q.stepId, agent: q.agent, kind: q.kind, via,
+      ...(r?.answer !== undefined && !r.decide ? { answer: r.answer } : {}),
+      ...(r?.notes !== undefined ? { notes: r.notes } : {}),
+      ...(r?.decide ? { decide: true } : {}),
+    });
   }
 
   // Drive an orphaned flow run (one with no terminal record) to a terminal

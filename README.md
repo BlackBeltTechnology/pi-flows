@@ -83,6 +83,7 @@ pi-flows does no Anthropic-specific prompt or wire handling. Flow agents get pi'
 | `/flows` | List and manage flows (run, delete) |
 | `/skill:manage-flows` | Load the flow/agent create-and-edit reference skill |
 | `/flows:delete` | Delete a flow |
+| `/flows:ask-session [question_id]` | Post open flow questions (or one) into this session as `flow:ask` messages for the model to answer |
 | `alt+x` | Abort running flow / dismiss flow summary |
 | `alt+o` | Inspect agents (enter dashboard/summary navigate mode) |
 | `alt+t` | Toggle thinking in the agent-detail overlay |

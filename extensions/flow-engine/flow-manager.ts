@@ -10,7 +10,7 @@ import type { AgentConfig, DeciderSpec, FlowConfig, FlowResult, NodeKind, AgentS
 import type { ParentModelSnapshot } from "./model-roles.js";
 import type { FlowIOAdapter, FlowObserver } from "./flow-io.js";
 import type { ExtensionAPI, Skill } from "@earendil-works/pi-coding-agent";
-import { FlowMailbox } from "./flow-mailbox.js";
+import { FlowMailbox, renderMail } from "./flow-mailbox.js";
 import { DEFAULT_ASK_TIMEOUT_S } from "./flows-settings.js";
 
 
@@ -59,8 +59,25 @@ export class FlowManager {
   ) {
     this.mailbox = new FlowMailbox({
       onQuestion: (q) => { for (const obs of this.observers) obs.onQuestion?.(q); },
-      onAnswer: (q, via) => { for (const obs of this.observers) obs.onAnswer?.(q, via); },
+      onAnswer: (q, via, result) => { for (const obs of this.observers) obs.onAnswer?.(q, via, result); },
     }, { defaultTimeoutS: () => this.askTimeoutS });
+  }
+
+  /**
+   * Person-triggered only (`flow:ask-session` / `/flows:ask-session`): post the
+   * open questions — or just `questionId` — into the session, one `flow:ask`
+   * followUp prompt each (starts a turn when idle, never interrupts). Never
+   * called automatically. Returns the posted ids. See change: flow-ask-session.
+   */
+  askSession(questionId?: string): string[] {
+    const qs = this.mailbox.open().filter((q) => !questionId || q.question_id === questionId);
+    for (const q of qs) {
+      this.config.getPi().sendMessage?.(
+        { customType: "flow:ask", content: renderMail([q]), display: true },
+        { deliverAs: "followUp", triggerTurn: true },
+      );
+    }
+    return qs.map((q) => q.question_id);
   }
 
   get isRunning(): boolean {

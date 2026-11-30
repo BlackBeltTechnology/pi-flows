@@ -5,9 +5,9 @@
  * Drives the REAL extension (`activate` → `session_start` → tools / events)
  * with real agent sessions on a scripted faux provider. The parent session is
  * the test: it calls `flow_run` / `flow_control` like the main model would.
- * The engine must never message the parent session (`pi.sendMessage`):
- * questions, notes and the run end are read with `flow_control`
- * (change: parent-mailbox-pull-only).
+ * Nothing is posted into the parent session on its own: a person posts open
+ * questions with `flow:ask-session` / `/flows:ask-session` (change:
+ * flow-ask-session); notes and the run end are read with `flow_control`.
  *
  * Agents are scripted by task markers: `@@CALL <tool> <json>@@` makes the
  * agent call that tool; after a tool result the agent finishes with
@@ -49,7 +49,7 @@ function responder(context: any): any {
   return scriptFinish({ status: "complete", summary: "plain" });
 }
 
-const CHANNELS = ["flow:question", "flow:answer", "flow:complete", "flow:flow-started"];
+const CHANNELS = ["flow:question", "flow:answer", "flow:complete", "flow:flow-started", "flow:reply-result", "flow:ask-session-result"];
 
 async function boot(
   flows: Record<string, string>,
@@ -74,7 +74,7 @@ async function boot(
     tick();
   });
   const of = (name: string) => events.filter((e) => e.name === name).map((e) => e.data);
-  /** Everything the engine sent into the parent session — must stay empty. */
+  /** Everything the engine sent into the parent session (only on flow:ask-session). */
   const sent = () => host.sent;
   const control = (params: any, signal?: AbortSignal) => host.callTool("flow_control", params, signal);
   const run = (params: any) => host.callTool("flow_run", params);
@@ -83,6 +83,19 @@ async function boot(
 }
 
 const text = (r: any) => (r?.content ?? []).map((b: any) => b.text ?? "").join("");
+
+/** A posted question: one visible `flow:ask` followUp prompt that starts a turn (TUI, print, dashboard alike). */
+function expectAsks(t: { sent: () => any[] }, ids: string[]) {
+  const s = t.sent();
+  expect(s).toHaveLength(ids.length);
+  s.forEach((m, i) => {
+    expect(m.message.customType).toBe("flow:ask");
+    expect(m.message.display).toBe(true);
+    expect(m.options).toEqual({ deliverAs: "followUp", triggerTurn: true });
+    expect(String(m.message.content)).toContain(ids[i]);
+    expect(String(m.message.content)).toMatch(/flow_control/);
+  });
+}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 
@@ -162,7 +175,7 @@ describe("flow:run typed inputs are a pre-start check", () => {
 // ---- ask_parent ---------------------------------------------------------------
 
 describe("ask_parent", () => {
-  it("round trip: question stored (never pushed), status lists it, parent replies, agent receives the answer", async () => {
+  it("round trip: question stored (not posted), status lists it, parent replies, agent receives the answer", async () => {
     const { flows, agents } = oneAsk({ question: "Use v2 API?" });
     const t = await boot(flows, agents);
     const r = await t.run({ flow: "t:ask", task: "go" });
@@ -170,7 +183,7 @@ describe("ask_parent", () => {
     const q = t.of("flow:question")[0];
     expect(q).toMatchObject({ runId: r.details.runId, stepId: "s", agent: "worker", question: "Use v2 API?" });
     await sleep(1300);
-    expect(t.sent()).toHaveLength(0);
+    expect(t.sent()).toHaveLength(0); // nothing is posted unless a person asks for it
     const st = await t.control({ action: "status" });
     expect(text(st)).toContain(q.question_id);
     expect(text(st)).toContain("Use v2 API?");
@@ -271,7 +284,7 @@ describe("parallel questions", () => {
     ].join("\n") + "\n",
   };
 
-  it("two parallel asks: nothing pushed, distinct ids, one wait returns both, independent resume, multi-reply", async () => {
+  it("two parallel asks: nothing posted, distinct ids, one wait returns both, independent resume, multi-reply", async () => {
     const t = await boot(flows, { worker: agentMd("worker") });
     await t.run({ flow: "t:par", task: "go" });
     await t.until(() => t.of("flow:question").length === 2);
@@ -312,6 +325,151 @@ describe("parallel questions", () => {
     await t.until(() => t.of("flow:question").length === 3);
     expect(new Set(t.of("flow:question").map((q) => q.item?.index))).toEqual(new Set([0, 1, 2]));
     await t.control({ action: "cancel" });
+  });
+});
+
+// ---- flow:reply (people answer from the dashboard; change: flow-reply-event) ----
+
+describe("flow:reply", () => {
+  it("a person answers: the asker gets it, flow:answer carries it, flow:reply-result answered", async () => {
+    const { flows, agents } = oneAsk({ question: "Use v2?", options: ["yes", "no"] });
+    const t = await boot(flows, agents);
+    await t.host.emit("flow:run", { flowName: "t:ask", task: "go", notifyParent: true });
+    await t.until(() => t.of("flow:question").length === 1);
+    const q = t.of("flow:question")[0];
+    await t.host.emit("flow:reply", { question_id: q.question_id, answer: "yes", notes: "go v2", requestId: "r1" });
+    expect(t.of("flow:reply-result")[0]).toEqual({ question_id: q.question_id, outcome: "answered", requestId: "r1" });
+    const done = await t.complete();
+    expect(done.results.s.summary).toMatch(/^GOT:ask_parent:yes/);
+    expect(t.of("flow:answer")[0]).toMatchObject({ question_id: q.question_id, via: "reply", answer: "yes", notes: "go v2" });
+    expect(t.sent()).toHaveLength(0);
+  });
+
+  it("an invalid answer keeps the question open and reports why", async () => {
+    const { flows, agents } = oneAsk({ question: "pick", options: ["a", "b"] });
+    const t = await boot(flows, agents);
+    await t.run({ flow: "t:ask", task: "go" });
+    await t.until(() => t.of("flow:question").length === 1);
+    const q = t.of("flow:question")[0];
+    await t.host.emit("flow:reply", { question_id: q.question_id, answer: "z" });
+    const r = t.of("flow:reply-result")[0];
+    expect(r).toMatchObject({ question_id: q.question_id, outcome: "invalid", options: ["a", "b"] });
+    expect(r.reason).toBeTruthy();
+    expect(t.of("flow:answer")).toHaveLength(0);
+    await t.control({ action: "cancel" });
+  });
+
+  it("first reply wins: a person's reply after the model's gets not_pending", async () => {
+    const { flows, agents } = oneAsk({ question: "q" });
+    const t = await boot(flows, agents);
+    await t.run({ flow: "t:ask", task: "go" });
+    await t.until(() => t.of("flow:question").length === 1);
+    const q = t.of("flow:question")[0];
+    await t.control({ action: "reply", question_id: q.question_id, answer: "model" });
+    await t.host.emit("flow:reply", { question_id: q.question_id, answer: "person" });
+    expect(t.of("flow:reply-result")[0]).toMatchObject({ question_id: q.question_id, outcome: "not_pending" });
+    const done = await t.complete();
+    expect(done.results.s.summary).toBe("GOT:ask_parent:model");
+  });
+
+  it("decide: true delegates a fork to its decider", async () => {
+    const t = await boot(forkFlow("\n    agent: router"), { worker: agentMd("worker"), router: agentMd("router") });
+    await t.run({ flow: "t:fork", task: "go" });
+    await t.until(() => t.of("flow:question").length === 1);
+    const q = t.of("flow:question")[0];
+    await t.host.emit("flow:reply", { question_id: q.question_id, decide: true });
+    expect(t.of("flow:reply-result")[0]).toMatchObject({ outcome: "answered" });
+    expect(t.of("flow:answer")[0]).toMatchObject({ via: "reply", decide: true });
+    const done = await t.complete();
+    expect(done.results["do-fix"].status).not.toBe("skipped");
+  });
+});
+
+describe("question events carry the effective timeout and the answer", () => {
+  it("flow:question has the default timeoutS and expiresAt", async () => {
+    const { flows, agents } = oneAsk({ question: "q" });
+    const t = await boot(flows, agents);
+    const t0 = Date.now();
+    await t.run({ flow: "t:ask", task: "go" });
+    await t.until(() => t.of("flow:question").length === 1);
+    const q = t.of("flow:question")[0];
+    expect(q.timeoutS).toBe(3600);
+    expect(q.expiresAt).toBeGreaterThanOrEqual(t0 + 3600_000);
+    expect(q.expiresAt).toBeLessThan(Date.now() + 3600_000 + 1000);
+    await t.control({ action: "cancel" });
+  });
+
+  it("flow:answer on timeout carries the default as answer", async () => {
+    const { flows, agents } = oneAsk({ question: "q", timeout_s: 1, default: "Skip it" });
+    const t = await boot(flows, agents);
+    await t.run({ flow: "t:ask", task: "go" });
+    await t.complete();
+    expect(t.of("flow:question")[0]).toMatchObject({ timeoutS: 1 });
+    expect(t.of("flow:answer")[0]).toMatchObject({ via: "timeout", answer: "Skip it" });
+  });
+});
+
+// ---- asking the session is person-triggered (change: flow-ask-session) --------
+
+describe("flow:ask-session and /flows:ask-session", () => {
+  const par = {
+    "t/par": [
+      "name: par", "description: d", "steps:",
+      `  - id: a\n    type: agent\n    agent: worker\n    task: ${call("ask_parent", { question: "from a" })}`,
+      `  - id: b\n    type: agent\n    agent: worker\n    task: ${call("ask_parent", { question: "from b" })}`,
+    ].join("\n") + "\n",
+  };
+
+  it("the event posts every open question, one prompt each; the model answers with flow_control", async () => {
+    const t = await boot(par, { worker: agentMd("worker") });
+    await t.host.emit("flow:run", { flowName: "t:par", task: "go", notifyParent: true });
+    await t.until(() => t.of("flow:question").length === 2);
+    await sleep(1300);
+    expect(t.sent()).toHaveLength(0);
+    await t.host.emit("flow:ask-session", { requestId: "k1" });
+    const ids = t.of("flow:question").map((q) => q.question_id);
+    expectAsks(t, ids);
+    expect(t.of("flow:ask-session-result")[0]).toEqual({ posted: ids, requestId: "k1" });
+    for (const id of ids) await t.control({ action: "reply", question_id: id, answer: "ok" });
+    expect((await t.complete()).status).toBe("success");
+  });
+
+  it("the event with question_id posts only that question", async () => {
+    const t = await boot(par, { worker: agentMd("worker") });
+    await t.run({ flow: "t:par", task: "go" });
+    await t.until(() => t.of("flow:question").length === 2);
+    const qb = t.of("flow:question").find((q) => q.stepId === "b");
+    await t.host.emit("flow:ask-session", { question_id: qb.question_id });
+    expectAsks(t, [qb.question_id]);
+    await t.control({ action: "cancel" });
+  });
+
+  it("an unknown or closed question posts nothing and says so", async () => {
+    const t = await boot(par, { worker: agentMd("worker") });
+    await t.host.emit("flow:ask-session", { question_id: "q-nope" });
+    expect(t.sent()).toHaveLength(0);
+    expect(t.of("flow:ask-session-result")[0]).toEqual({ posted: [] });
+  });
+
+  it("TUI: /flows:ask-session posts the open questions; without any it only notifies", async () => {
+    const { flows, agents } = oneAsk({ question: "Use v2?" });
+    const t = await boot(flows, agents);
+    const cmd = t.host.commands.get("flows:ask-session");
+    expect(cmd).toBeTruthy();
+    const notes: string[] = [];
+    const ctx = { hasUI: true, ui: { notify: (m: string) => notes.push(m) } };
+    await cmd.handler("", ctx);
+    expect(t.sent()).toHaveLength(0);
+    expect(notes.join(" ")).toMatch(/no open flow questions/i);
+    await t.run({ flow: "t:ask", task: "go" });
+    await t.until(() => t.of("flow:question").length === 1);
+    const q = t.of("flow:question")[0];
+    await cmd.handler("", ctx);
+    expectAsks(t, [q.question_id]);
+    await cmd.handler(q.question_id, ctx); // a specific id works too
+    expect(t.sent()).toHaveLength(2);
+    await t.control({ action: "reply", question_id: q.question_id, answer: "yes" });
+    expect((await t.complete()).results.s.summary).toBe("GOT:ask_parent:yes");
   });
 });
 
@@ -452,7 +610,7 @@ describe("cancel and scope", () => {
     expect(w.details.outcome?.status).toBe("success");
   });
 
-  it("code-node notes: never pushed, listed by status without consuming, returned by wait", async () => {
+  it("code-node notes: never posted, listed by status without consuming, returned by wait", async () => {
     const flows = { "t/tell": "name: tl\ndescription: d\nsteps:\n  - id: c\n    type: code\n  - id: s\n    type: agent\n    agent: worker\n    blockedBy: [c]\n    task: " + call("ask_parent", { question: "hold" }) + "\n" };
     const t = await boot(flows, { worker: agentMd("worker") }, {}, {
       "t/tell/c.ts": `export default async (_i: unknown, ctx: any) => { ctx.parent.tell("halfway"); ctx.parent.tell("almost"); return {}; };\n`,
