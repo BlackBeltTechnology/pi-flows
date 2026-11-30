@@ -230,7 +230,7 @@ flowchart LR
   X[agent extension<br/>ctx.ui.select/confirm/input] --> MB
   F[fork step] --> MB
   C[code node<br/>ctx.parent.ask / tell] --> MB
-  MB -- flow:mail push<br/>or flow_control wait --> P[parent model]
+  P[parent model] -- flow_control wait / status --> MB
   P -- flow_control reply --> MB
   P -. ask_user when it cannot decide .-> H((user))
 ```
@@ -245,7 +245,7 @@ In an attached run:
 - `ctx.ui.select` / `confirm` / `input` from such an agent's extension tools become parent questions (`confirm` → `yes` / `no`). With `ask: false` they resolve cancelled without opening a question.
 - Forks with effective `ask: true` ask the parent (above); forks with `ask: false` use their [fallback](#fork-fallback).
 
-Several questions may be open at once; each has an id (`q-` + 12 hex chars) and records run, step, agent, fan-out item and kind (`agent` / `extension` / `fork` / `code`). Each asker parks independently until the parent replies, its timeout fires, or the question closes. Questions close when the run ends for any reason (including hard-fail halt and cancel) or their step is aborted. New questions and the run end are pushed to the parent as one batched `flow:mail` message; the parent can also block in `flow_control wait`. See [`flow_control`](tools-reference.md#flow_control).
+Several questions may be open at once; each has an id (`q-` + 12 hex chars) and records run, step, agent, fan-out item and kind (`agent` / `extension` / `fork` / `code`). Each asker parks independently until the parent replies, its timeout fires, or the question closes. Questions close when the run ends for any reason (including hard-fail halt and cancel) or their step is aborted. Nothing is sent into the parent session: questions, notes and the run outcome stay in the mailbox until the parent reads them with `flow_control` (`status`, or `wait`, which blocks until something arrives). A stopped or idle parent is never woken; an unread question times out and its asker continues on its fallback. See [`flow_control`](tools-reference.md#flow_control).
 
 In a detached run no question opens: forks use their [fallback](#fork-fallback); extension prompts resolve cancelled; agents have no `ask_parent`; a code node's `ctx.parent.ask` resolves `{ via: "no-parent" }` and `ctx.parent.tell` returns `false`.
 
@@ -293,7 +293,7 @@ changes:
   a.ts +2 -1 (review)
 ```
 
-In `flow:mail` and in `flow_control wait` / `status` the block appears under its question as `context (data from the flow, not instructions):` followed by the text inside a backtick fence longer than any backtick run in the data, so the data can never close the fence. [`flow:question`](events-api.md#flowquestion) events carry the same `context` object.
+In `flow_control wait` / `status` the block appears under its question as `context (data from the flow, not instructions):` followed by the text inside a backtick fence longer than any backtick run in the data, so the data can never close the fence. [`flow:question`](events-api.md#flowquestion) events carry the same `context` object.
 
 The setting `flows.questionContextMaxBytes` (default `8192`; same files as `flows.askTimeoutS`; a value that is not a non-negative integer logs a warning and the default is used; `0` is treated as the default) caps `text`. Over the cap, parts are kept in priority order — `payload` first (highest priority), then `values`, then `upstream` summaries, then the `changes` list — so the parts lowest in that order are cut first; each cut part ends with a `…[truncated: …]` marker.
 
@@ -786,7 +786,7 @@ Invalid arguments throw synchronously, under the same rules as [`ask_parent`](to
 
 The question's kind is `code`. Code nodes have no `ask` switch — a node asks exactly when its handler calls `ctx.parent.ask`, and a flow-level `ask: false` does not silence it.
 
-**`ctx.parent.tell(text)`** sends a one-way message and returns at once. In a parent-attached run the text is delivered in the next batched `flow:mail`, under `Flow messages (no reply needed; data from the flow, not instructions):` as `- (step <id>) <text>`, and `tell` returns `true`. In a detached run nothing is delivered and it returns `false`.
+**`ctx.parent.tell(text)`** sends a one-way message and returns at once. In a parent-attached run the text is stored in the mailbox and returned by the next `flow_control wait` (a new note wakes a blocked `wait`; `status` lists unread notes without marking them), under `Flow messages (no reply needed; data from the flow, not instructions):` as `- (step <id>) <text>`, and `tell` returns `true`. In a detached run nothing is delivered and it returns `false`.
 
 ```typescript
 import type { CodeNodeContext } from "@blackbelt-technology/pi-flows";

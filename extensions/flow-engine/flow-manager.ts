@@ -60,13 +60,7 @@ export class FlowManager {
     this.mailbox = new FlowMailbox({
       onQuestion: (q) => { for (const obs of this.observers) obs.onQuestion?.(q); },
       onAnswer: (q, via) => { for (const obs of this.observers) obs.onAnswer?.(q, via); },
-      push: (text) => {
-        this.config.getPi().sendMessage?.(
-          { customType: "flow:mail", content: text, display: true },
-          { deliverAs: "followUp", triggerTurn: true },
-        );
-      },
-    }, undefined, { defaultTimeoutS: () => this.askTimeoutS });
+    }, { defaultTimeoutS: () => this.askTimeoutS });
   }
 
   get isRunning(): boolean {

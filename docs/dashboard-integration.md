@@ -150,7 +150,7 @@ This event fires from `FlowManager.onAgentComplete` (the fan-out point where all
 // flow:answer
 { question_id, runId, stepId, agent, kind, via: "reply" | "timeout" | "cancel" }
 ```
-A `flow_question` without a matching `flow_answer` (same `question_id`) is still open — the dashboard can render the step as "waiting on parent" from that alone. Separately, the engine pushes new questions and the run end to the parent session as a custom message (`FlowManager`, `extensions/flow-engine/flow-manager.ts`): `pi.sendMessage({ customType: "flow:mail", content, display: true }, { deliverAs: "followUp", triggerTurn: true })`. It is a session message, not a `flow:*` bus event, and is not in `FLOW_EVENT_NAME_MAP`.
+A `flow_question` without a matching `flow_answer` (same `question_id`) is still open — the dashboard can render the step as "waiting on parent" from that alone. The engine sends no message into the parent session: the parent model reads questions, notes and the run outcome from the mailbox with `flow_control` (`wait` / `status`). `flow:question` / `flow:answer` are the only question traffic the dashboard sees.
 
 **Reconstruction is the dashboard's responsibility.** A branch in `pi-agent-dashboard/packages/shared/src/state-replay.ts` must:
 1. Extract and re-forward all `flow-event` entries (ordered by `seq`) from the session.

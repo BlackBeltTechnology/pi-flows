@@ -825,7 +825,7 @@ export default async function (input: Input, ctx: CodeNodeContext): Promise<Outp
 | `context.get(key)` | `(key) => unknown` | Current value of a declared run-context key or `changes`, including this node's unapplied writes. |
 | `context.set(key, value)` | `(key, value) => void` | Writes a key listed in the step's `writes_context`. Throws for any other key, for `changes`, or for a value of the wrong type (an uncaught throw is a soft failure). Applied only when the node completes. |
 | `parent.ask(spec)` | `(CodeAskSpec) => Promise<CodeAskResult>` | Asks the parent. Invalid arguments throw synchronously; the promise never rejects and resolves `reply`, `timeout`, `cancel` or `no-parent` (detached run). No `ask` switch applies. |
-| `parent.tell(text)` | `(text) => boolean` | One-way message, delivered in the next `flow:mail`; `false` in a detached run. |
+| `parent.tell(text)` | `(text) => boolean` | One-way note, stored for the parent's next `flow_control wait` / `status`; `false` in a detached run. |
 
 Full reference and example: [flows.md → Run context and the parent in code nodes](flows.md#run-context-and-the-parent-in-code-nodes).
 

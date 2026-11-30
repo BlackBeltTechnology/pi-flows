@@ -5,6 +5,18 @@ All notable changes to pi-flows will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **BREAKING — the parent session is never bothered** (`parent-mailbox-pull-only`). An attached run no longer sends anything into the parent session: no `flow:mail` message, no `followUp`, no `triggerTurn` — not for questions, not for `ctx.parent.tell` notes, not at run end. A stopped or idle session is never woken and an attached run costs it no extra turn. Questions, notes and the outcome stay stored until the parent reads them with the one `flow_control` tool: `wait` now also returns notes (`details.notes`; a new note wakes it), and `status` is a read-only snapshot that also lists unread notes and, with no active run, the last run's outcome. Unread questions time out (`timeout_s`, else `flows.askTimeoutS`) and the flow continues on its fallback. `flow_run` text updated. Dashboard `flow:question` / `flow:answer` events are unchanged.
+
+### Removed
+
+- `MailboxHooks.push`, `PUSH_BATCH_MS` and the `batchMs` constructor argument of `FlowMailbox` (now `new FlowMailbox(hooks?, opts?)`). Added `FlowMailbox.unseenNotes()`, `FlowMailbox.lastOutcome` and `WaitResult.notes`.
+
+**Migration:** a parent that relied on pushed `flow:mail` must poll: call `flow_control status` or block in `flow_control wait`.
+
 ## [v0.12.0] - 2026-11-30
 
 ### Added

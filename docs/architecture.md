@@ -320,9 +320,8 @@ flowchart LR
   F[fork step] --> P
   P[FlowRunOptions.parent<br/>runId + ask] --> MB[(FlowMailbox<br/>in FlowManager)]
   MB -- onQuestion/onAnswer --> OBS[observers<br/>EventEmitObserver emits + persists]
-  MB -- new unseen item --> W{wait registered?}
-  W -- yes --> WK[wake flow_control wait]
-  W -- no --> PU[1 s batch<br/>pi.sendMessage flow:mail<br/>followUp, triggerTurn]
+  MB -- new question / note / run end --> WK[wake blocked flow_control wait]
+  FS[flow_control wait / status] -- read --> MB
   FC[flow_control reply] --> MB -- resolve --> P
 ```
 
@@ -330,7 +329,7 @@ flowchart LR
 - **Parking.** Each question parks its asker independently; several may be open at once. Ids are `q-` + 12 hex chars of a UUID. A parked agent keeps its place in its wave.
 - **Default timeout.** A question without its own timeout closes after `flows.askTimeoutS` seconds (default 3600; `0` = none), read once when the run starts. Then `ask_parent` returns its no-answer text, a fork uses its fallback, and an extension prompt resolves cancelled. See [Question timeout](flows.md#question-timeout).
 - **Closing.** The run's questions close (`via: "cancel"`) when the run promise settles — before observers see `flow:complete` — and on `abort()`. The halt signal and step-abort signals close them earlier. A closed fork question ends the fork cancelled without an unhandled rejection.
-- **Push / wait.** Unseen questions and the run outcome are pushed in one batched visible message unless a `flow_control wait` is blocked, which is woken instead. Empty batches send nothing. `wait` marks what it returns, so returned questions never end a later wait.
+- **Pull-only.** The engine never sends a message into the parent session. Questions, `tell` notes and the run outcome stay stored until `flow_control` reads them; a new item wakes a blocked `wait`, otherwise nothing happens (a stopped or idle parent is never woken; an unread question times out). `wait` marks what it returns, so returned items never end a later wait; `status` marks nothing.
 
 ### Lifecycle marker turn guard
 

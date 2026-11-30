@@ -922,7 +922,7 @@ interface FlowManagerConfig {
 }
 ```
 
-`start` with `attached: true` hands the engine `FlowRunOptions.parent` bound to `mailbox`. When the run settles, its open questions close (`via: "cancel"`) and its outcome is recorded for the parent **before** observers get `onFlowComplete`. The mailbox pushes new questions and the run end to the parent as a batched `flow:mail` custom message (`deliverAs: "followUp"`, `triggerTurn: true`). `FlowMailbox` (`flow-mailbox.ts`, not re-exported from `index.js`) backs the `flow_control` tool: `ask(runId, spec, signal)`, `reply(input)`, `wait({ timeoutS, signal })`, `open()`, `closeRun(runId)`.
+`start` with `attached: true` hands the engine `FlowRunOptions.parent` bound to `mailbox`. When the run settles, its open questions close (`via: "cancel"`) and its outcome is recorded for the parent **before** observers get `onFlowComplete`. Nothing is sent into the parent session: questions, `tell` notes and the outcome stay in the mailbox until the parent reads them with `flow_control`. `FlowMailbox` (`flow-mailbox.ts`, not re-exported from `index.js`; `new FlowMailbox(hooks?, opts?)` with `opts.defaultTimeoutS`) backs the `flow_control` tool: `ask(runId, spec, signal)`, `reply(input)`, `wait({ timeoutS, signal })` (its `WaitResult` carries `notes: FlowNote[]`), `open()`, `unseenNotes(): FlowNote[]` (read-only), getter `lastOutcome: RunOutcome | null`, `closeRun(runId)`. Notes reset on `startRun`.
 
 ---
 
