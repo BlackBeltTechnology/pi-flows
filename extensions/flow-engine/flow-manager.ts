@@ -10,7 +10,7 @@ import type { AgentConfig, DeciderSpec, FlowConfig, FlowResult, NodeKind, AgentS
 import type { ParentModelSnapshot } from "./model-roles.js";
 import type { FlowIOAdapter, FlowObserver } from "./flow-io.js";
 import type { ExtensionAPI, Skill } from "@earendil-works/pi-coding-agent";
-import { FlowMailbox } from "./flow-mailbox.js";
+import { FlowMailbox, renderMail } from "./flow-mailbox.js";
 import { DEFAULT_ASK_TIMEOUT_S } from "./flows-settings.js";
 
 
@@ -59,7 +59,15 @@ export class FlowManager {
   ) {
     this.mailbox = new FlowMailbox({
       onQuestion: (q) => { for (const obs of this.observers) obs.onQuestion?.(q); },
-      onAnswer: (q, via) => { for (const obs of this.observers) obs.onAnswer?.(q, via); },
+      onAnswer: (q, via, result) => { for (const obs of this.observers) obs.onAnswer?.(q, via, result); },
+      // One followUp prompt per question: starts a turn when idle, never interrupts a busy model.
+      // Same path in the TUI, print mode and the dashboard.
+      prompt: (q) => {
+        this.config.getPi().sendMessage?.(
+          { customType: "flow:ask", content: renderMail([q]), display: true },
+          { deliverAs: "followUp", triggerTurn: true },
+        );
+      },
     }, { defaultTimeoutS: () => this.askTimeoutS });
   }
 

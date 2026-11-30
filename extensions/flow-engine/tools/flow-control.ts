@@ -31,7 +31,7 @@ export function registerFlowControlTool(
     label: "flow_control",
     description:
       "Drive the flow run you started with flow_run. Actions: " +
-      "Nothing is ever pushed to you: questions, flow notes and the run end wait here until you read them. " +
+      "Each new question is also posted to you once as a message; flow notes and the run end are never posted — read them here. " +
       "wait {timeout_s?} — return unseen questions, notes and the run end at once, else block until one arrives (default 300 s, max 600 s); " +
       "reply {question_id, answer, notes?, decide?} or {replies:[...]} — answer questions (answer may be a list for multi-select; decide:true delegates a fork to its decider); " +
       "status — run, node statuses, open questions, unread notes, or the last run's outcome (read-only); cancel — stop the run.",

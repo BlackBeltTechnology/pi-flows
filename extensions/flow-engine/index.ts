@@ -609,6 +609,20 @@ export function activate(pi: ExtensionAPI) {
     await runFlowByName(data?.flowName, { task: data?.task, flowInput: data?.inputs, notifyParent: data?.notifyParent === true });
   });
 
+  // People answer a question from the dashboard: same path and validation as
+  // `flow_control reply`; first reply wins. Never messages the parent session.
+  // See change: flow-reply-event.
+  pi.events?.on("flow:reply", (data: any) => {
+    const question_id = String(data?.question_id ?? "");
+    const out = flowManager.mailbox.reply({
+      question_id,
+      answer: data?.answer,
+      ...(data?.notes !== undefined ? { notes: data.notes } : {}),
+      ...(data?.decide ? { decide: true } : {}),
+    });
+    pi.events.emit("flow:reply-result", { ...out, ...(data?.requestId !== undefined ? { requestId: data.requestId } : {}) });
+  });
+
   // ── Parent orchestration tools (change: add-flow-parent-mailbox) ──
   registerFlowRunTool(pi, {
     getFlow: (name) => { if (!flowManager.isRunning) init(pkgRoot, projectRoot); return flows.get(name); },

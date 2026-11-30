@@ -4,9 +4,11 @@
 // Questions from worker agents (`ask_parent`), agent extension prompts
 // (`ctx.ui.*`) and fork steps park here until the parent replies through
 // `flow_control`, a timeout fires, or the asker can no longer continue. New
-// questions, `tell` notes and the run end wake a blocked `wait`; nothing is ever
-// pushed into the parent session — the parent reads with `flow_control`.
-// See change: add-flow-parent-mailbox, parent-mailbox-pull-only.
+// questions, `tell` notes and the run end wake a blocked `wait`. A new question
+// with no blocked wait is posted once into the parent session (`prompt` hook);
+// notes and the run end are never posted — the parent reads them with
+// `flow_control`. See change: add-flow-parent-mailbox, parent-mailbox-pull-only,
+// flow-reply-event.
 // ---------------------------------------------------------------------------
 
 import { fenceData, type QuestionContext } from "./question-context.js";
@@ -44,6 +46,8 @@ export interface QuestionSpec {
 export interface OpenQuestion extends QuestionSpec {
   question_id: string;
   runId: string;
+  /** Epoch ms when the effective timeout fires; absent without a timeout (change: flow-reply-event). */
+  expiresAt?: number;
 }
 
 /** How a question closed, as seen by its asker. */
@@ -87,7 +91,9 @@ export interface WaitResult {
 
 export interface MailboxHooks {
   onQuestion?: (q: OpenQuestion) => void;
-  onAnswer?: (q: OpenQuestion, via: CloseVia) => void;
+  onAnswer?: (q: OpenQuestion, via: CloseVia, result?: QuestionResult) => void;
+  /** Post a newly opened question into the parent session; skipped when a blocked `wait` takes it (change: flow-reply-event). */
+  prompt?: (q: OpenQuestion) => void;
 }
 
 interface Entry {
@@ -162,11 +168,18 @@ export class FlowMailbox {
   /** Open a question and park until it closes. Never rejects. */
   ask(runId: string, spec: QuestionSpec, signal?: AbortSignal): Promise<QuestionResult> {
     if (signal?.aborted) return Promise.resolve({ via: "cancel" });
-    const q: OpenQuestion = { ...spec, question_id: `q-${randomUUID().replace(/-/g, "").slice(0, 12)}`, runId };
+    const timeoutS = spec.timeoutS && spec.timeoutS > 0 ? spec.timeoutS : (this.opts.defaultTimeoutS?.() ?? 0);
+    // The open question carries the EFFECTIVE timeout (incl. the default) so events can show a countdown.
+    const { timeoutS: _own, ...rest } = spec;
+    const q: OpenQuestion = {
+      ...rest,
+      question_id: `q-${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      runId,
+      ...(timeoutS > 0 ? { timeoutS, expiresAt: Date.now() + timeoutS * 1000 } : {}),
+    };
     return new Promise<QuestionResult>((resolve) => {
       const entry: Entry = { q, resolve, waitSeen: false };
       this.entries.set(q.question_id, entry);
-      const timeoutS = spec.timeoutS && spec.timeoutS > 0 ? spec.timeoutS : (this.opts.defaultTimeoutS?.() ?? 0);
       if (timeoutS > 0) {
         entry.timer = setTimeout(() => this.close(entry, { via: "timeout", answer: spec.default }), timeoutS * 1000);
         (entry.timer as { unref?: () => void }).unref?.();
@@ -177,7 +190,8 @@ export class FlowMailbox {
         entry.detach = () => signal.removeEventListener("abort", onAbort);
       }
       safe(() => this.hooks.onQuestion?.(q));
-      safe(() => this.announce());
+      if (this.waiter) safe(() => this.announce());
+      else safe(() => this.hooks.prompt?.(q));
     });
   }
 
@@ -274,7 +288,7 @@ export class FlowMailbox {
     if (entry.timer) clearTimeout(entry.timer);
     entry.detach?.();
     entry.resolve(result);
-    safe(() => this.hooks.onAnswer?.(entry.q, result.via));
+    safe(() => this.hooks.onAnswer?.(entry.q, result.via, result));
   }
 
   /** Wake a blocked wait; nothing is pushed anywhere. */

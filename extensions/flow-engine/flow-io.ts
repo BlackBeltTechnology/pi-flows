@@ -6,7 +6,7 @@
 // ---------------------------------------------------------------------------
 
 import type { AgentConfig, AgentResult, DecisionEvent, FlowConfig, FlowResult, NodeKind, AgentStartedExtra, ItemRef } from "./types.js";
-import type { CloseVia, OpenQuestion } from "./flow-mailbox.js";
+import type { CloseVia, OpenQuestion, QuestionResult } from "./flow-mailbox.js";
 
 // ---- FlowIOAdapter --------------------------------------------------------
 
@@ -89,7 +89,7 @@ export interface FlowObserver {
   /** A parent-attached run opened a question (change: add-flow-parent-mailbox). */
   onQuestion?(question: OpenQuestion): void;
   /** A question closed: answered, timed out or cancelled. */
-  onAnswer?(question: OpenQuestion, via: CloseVia): void;
+  onAnswer?(question: OpenQuestion, via: CloseVia, result?: QuestionResult): void;
   /** A completed step's run-context write was applied (change: flow-context-and-parent-asks). */
   onContextWrite?(stepId: string, key: string, value: unknown): void;
 }

@@ -212,7 +212,7 @@ A fork SHALL use its fallback when it cannot ask (the run is detached, or its ef
 - **THEN** validation SHALL report an error naming the fork
 
 ### Requirement: Every question carries a context block
-Every question SHALL carry a context block, shown next to the question in `flow:mail`, in `flow_control wait` / `status` and in `flow:question`. It SHALL hold the flow and asking step, each declared run-context value, the `changes` file list (paths with added/removed line counts, no patches), the `summary` of each completed upstream step, and the asker's payload. It SHALL be labelled as data from the flow, not instructions.
+Every question SHALL carry a context block, shown next to the question in the posted `flow:ask` message, in `flow_control wait` / `status` and in `flow:question`. It SHALL hold the flow and asking step, each declared run-context value, the `changes` file list (paths with added/removed line counts, no patches), the `summary` of each completed upstream step, and the asker's payload. It SHALL be labelled as data from the flow, not instructions.
 
 #### Scenario: Upstream work is visible
 - **WHEN** step `review` (upstream of fork `ship?`) completed with summary `"2 findings"`, the run context holds `ticket = "ABC-1"`, and `ship?` asks

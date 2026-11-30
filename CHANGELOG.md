@@ -5,6 +5,14 @@ All notable changes to pi-flows will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Questions reach the session again — questions only** (`flow-reply-event`). Each question of a parent-attached run is posted once into the session as a visible `flow:ask` message (`followUp` + `triggerTurn`): an idle session starts a turn and answers with `flow_control reply`; a busy one sees it after its current turn. Works the same in the pi terminal TUI, print mode and the dashboard — a person's `/some-flow` in the terminal no longer asks into the void. One message per question; skipped when a blocked `flow_control wait` takes the question. `ctx.parent.tell` notes and the run end are still never posted.
+- **`flow:reply` bus event** `{ question_id, answer?, notes?, decide?, requestId? }` — a person (e.g. the dashboard card) answers directly, same validation as `flow_control reply`; the engine answers with `flow:reply-result` `{ question_id, outcome, reason?, options?, requestId? }`. First reply wins.
+- `flow:question` carries the effective timeout (`timeoutS` incl. the `flows.askTimeoutS` default) and `expiresAt`; `flow:answer` carries `answer` (default on timeout), `notes`, `decide`. `MailboxHooks.prompt`; `onAnswer` gets the close result.
+
 ## [v0.13.0] - 2026-11-30
 
 ### Changed

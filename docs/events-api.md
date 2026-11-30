@@ -511,7 +511,8 @@ pi.events.on("flow:question", (data: {
   multiSelect?: boolean;
   allowCustom?: boolean;
   canDecide?:   boolean;                         // fork: delegation to its decider is offered
-  timeoutS?:    number;
+  timeoutS?:    number;                         // effective timeout, incl. the flows.askTimeoutS default; omitted when none
+  expiresAt?:   number;                         // epoch ms the question times out; omitted when no timeout
   default?:     string | string[];
   payload?:     Record<string, unknown>;         // the asker's own context (ask_parent `context`, fork `ask_context:`)
   context?:     {                                // context block, built when the question opened
@@ -526,7 +527,7 @@ pi.events.on("flow:question", (data: {
 }) => { ... });
 ```
 
-Several questions may be open at once (parallel steps, fan-out instances, extension prompts). The `context` object is the same [question context block](flows.md#question-context-block) the parent sees in `flow_control` `wait` / `status`.
+Several questions may be open at once (parallel steps, fan-out instances, extension prompts). The `context` object is the same [question context block](flows.md#question-context-block) the parent sees in `flow_control` `wait` / `status`. Unless a `flow_control wait` is blocked, the question is also posted once into the parent session as a visible `flow:ask` custom message (follow-up, `triggerTurn: true`; never interrupts a turn in progress). Answer it from outside the model with [`flow:reply`](#flowreply--flowreply-result).
 
 ---
 
@@ -542,10 +543,13 @@ pi.events.on("flow:answer", (data: {
   agent:       string;
   kind:        "agent" | "extension" | "fork" | "code";
   via:         "reply" | "timeout" | "cancel";
+  answer?:     string | string[];   // the reply, or the question's default on timeout; omitted on decide
+  notes?:      string;              // reply notes
+  decide?:     true;                // reply delegated a fork to its decider
 }) => { ... });
 ```
 
-Every open question closes — `via: "cancel"` — when the run ends for any reason (success, error, hard-fail halt, cancel) or its step is aborted, always **before** the run's `flow:complete`. Orphan reconciliation on resume persists `flow:answer { question_id, via: "cancel", runId }` for each question left open, before the run's terminal record.
+The persisted `flow_answer` entry carries `answer` / `notes` / `decide` too. Every open question closes — `via: "cancel"` — when the run ends for any reason (success, error, hard-fail halt, cancel) or its step is aborted, always **before** the run's `flow:complete`. Orphan reconciliation on resume persists `flow:answer { question_id, via: "cancel", runId }` for each question left open, before the run's terminal record.
 
 ---
 
@@ -686,7 +690,7 @@ pi.events.emit("flow:run", { flowName: "my-flow" });
 
 **Payload:** `{ flowName: string; task?: string; inputs?: Record<string, unknown>; notifyParent?: boolean }`
 
-`notifyParent: true` makes the run [parent-attached](flows.md#parent-attached-runs): its questions, notes and outcome wait in the mailbox of the session that emitted the event, which reads and answers them with `flow_control` (nothing is sent into that session). Without it the run is detached and never asks anyone. The main-session [`flow_run`](tools-reference.md#flow_run) tool uses this same dispatch path with `notifyParent: true`.
+`notifyParent: true` makes the run [parent-attached](flows.md#parent-attached-runs): its questions, notes and outcome wait in the mailbox of the session that emitted the event, which reads and answers them with `flow_control`. Each question is also posted once into that session as a `flow:ask` message (unless a `flow_control wait` is blocked); notes and the outcome are never posted. Without it the run is detached and never asks anyone. The main-session [`flow_run`](tools-reference.md#flow_run) tool uses this same dispatch path with `notifyParent: true`.
 
 #### Dispatch is always observable
 
@@ -837,6 +841,30 @@ pi.events.on("flow:delete-result", (data: {
   success:   boolean;
   flowName:  string;
   error?:    string;
+}) => { ... });
+```
+
+---
+
+### `flow:reply` / `flow:reply-result`
+
+Answer an open parent question from outside the model (e.g. a person on the dashboard card). Applied exactly like [`flow_control reply`](tools-reference.md#flow_control), same validation. The first reply wins (person or model); a later one gets `not_pending`.
+
+```typescript
+pi.events.emit("flow:reply", {
+  question_id: string;
+  answer?:     string | string[];
+  notes?:      string;
+  decide?:     boolean;
+  requestId?:  string;   // echoed on the result
+});
+
+pi.events.on("flow:reply-result", (data: {
+  question_id: string;
+  outcome:     "answered" | "invalid" | "not_pending";
+  reason?:     string;     // invalid: why
+  options?:    string[];   // invalid: the valid options
+  requestId?:  string;
 }) => { ... });
 ```
 
